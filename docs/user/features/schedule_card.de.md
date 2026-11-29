@@ -137,22 +137,23 @@ Das Zeitplan-Datenformat folgt dem gleichen Format wie die Aktion `homematicip_l
 
 ```yaml
 schedule_data:
-  "1":
-    weekdays: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY]
-    time: "06:30"
-    condition: fixed_time
-    target_channels: ["1_1"]
-    level: 0.8
-    duration: 1min
-  "2":
-    weekdays: [SATURDAY, SUNDAY]
-    time: "08:00"
-    condition: astro
-    astro_type: sunrise
-    astro_offset_minutes: 30
-    target_channels: ["1_1"]
-    level: 0.5
-    duration: 30min
+  entries:
+    "1":
+      weekdays: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY]
+      time: "06:30"
+      condition: fixed_time
+      target_channels: ["1_1"]
+      level: 0.8
+      duration: 1min
+    "2":
+      weekdays: [SATURDAY, SUNDAY]
+      time: "08:00"
+      condition: astro
+      astro_type: sunrise
+      astro_offset_minutes: 30
+      target_channels: ["1_1"]
+      level: 0.5
+      duration: 30min
 ```
 
 ---

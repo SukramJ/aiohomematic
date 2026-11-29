@@ -219,31 +219,32 @@ action: homematicip_local.set_schedule
 data:
   device_id: abcdefg...
   schedule_data:
-    "1": # Eintrag 1
-      weekdays:
-        - SUNDAY
-        - MONDAY
-        - TUESDAY
-        - WEDNESDAY
-        - THURSDAY
-        - FRIDAY
-      time: "06:00"
-      condition: fixed_time
-      target_channels:
-        - "1_1"
-      level: 0.5 # 50% Helligkeit
-      duration: 1min
-      ramp_time: 10s
-    "2": # Eintrag 2
-      weekdays:
-        - SATURDAY
-      time: "08:00"
-      condition: fixed_time
-      target_channels:
-        - "1_1"
-      level: 0.3 # 30% Helligkeit
-      duration: 1min
-      ramp_time: 10s
+    entries:
+      "1": # Eintrag 1
+        weekdays:
+          - SUNDAY
+          - MONDAY
+          - TUESDAY
+          - WEDNESDAY
+          - THURSDAY
+          - FRIDAY
+        time: "06:00"
+        condition: fixed_time
+        target_channels:
+          - "1_1"
+        level: 0.5 # 50% Helligkeit
+        duration: 1min
+        ramp_time: 10s
+      "2": # Eintrag 2
+        weekdays:
+          - SATURDAY
+        time: "08:00"
+        condition: fixed_time
+        target_channels:
+          - "1_1"
+        level: 0.3 # 30% Helligkeit
+        duration: 1min
+        ramp_time: 10s
 ```
 
 ### Zeitplan abrufen
@@ -262,32 +263,35 @@ Der Service gibt die Zeitplandaten im selben Format zurück, das vom set_schedul
 ```yaml
 # Antwortbeispiel gespeichert in current_schedule
 {
-  "1":
+  "entries":
     {
-      "weekdays":
-        ["SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY"],
-      "time": "06:00",
-      "condition": "fixed_time",
-      "astro_type": null,
-      "astro_offset_minutes": 0,
-      "target_channels": ["1_1"],
-      "level": 0.5,
-      "level_2": null,
-      "duration": "1min",
-      "ramp_time": "10s",
-    },
-  "2":
-    {
-      "weekdays": ["SATURDAY"],
-      "time": "08:00",
-      "condition": "fixed_time",
-      "astro_type": null,
-      "astro_offset_minutes": 0,
-      "target_channels": ["1_1"],
-      "level": 0.3,
-      "level_2": null,
-      "duration": "1min",
-      "ramp_time": "10s",
+      "1":
+        {
+          "weekdays":
+            ["SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY"],
+          "time": "06:00",
+          "condition": "fixed_time",
+          "astro_type": null,
+          "astro_offset_minutes": 0,
+          "target_channels": ["1_1"],
+          "level": 0.5,
+          "level_2": null,
+          "duration": "1min",
+          "ramp_time": "10s",
+        },
+      "2":
+        {
+          "weekdays": ["SATURDAY"],
+          "time": "08:00",
+          "condition": "fixed_time",
+          "astro_type": null,
+          "astro_offset_minutes": 0,
+          "target_channels": ["1_1"],
+          "level": 0.3,
+          "level_2": null,
+          "duration": "1min",
+          "ramp_time": "10s",
+        },
     },
 }
 ```
@@ -430,28 +434,29 @@ Jeder Eintrag wird durch das `SimpleScheduleEntry`-Pydantic-Modell validiert und
 
 ```yaml
 schedule_data:
-  "1": # Werktag morgens (feste Zeit)
-    weekdays: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY]
-    time: "06:30"
-    condition: fixed_time
-    target_channels: ["1_1"]
-    level: 0.8 # 80% Helligkeit
-    duration: 1min
-    ramp_time: 10s
-    astro_type: null
-    astro_offset_minutes: 0
-    level_2: null
-  "2": # Wochenende morgens (sonnenaufgangsbasiert)
-    weekdays: [SATURDAY, SUNDAY]
-    time: "08:00" # Rueckfallzeit
-    condition: fixed_if_after_astro # 08:00 verwenden, wenn nach Sonnenaufgang, sonst Sonnenaufgang
-    astro_type: sunrise
-    astro_offset_minutes: 30 # 30 Minuten nach Sonnenaufgang
-    target_channels: ["1_1"]
-    level: 0.5 # 50% Helligkeit
-    duration: 30min
-    ramp_time: 5s
-    level_2: null
+  entries:
+    "1": # Werktag morgens (feste Zeit)
+      weekdays: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY]
+      time: "06:30"
+      condition: fixed_time
+      target_channels: ["1_1"]
+      level: 0.8 # 80% Helligkeit
+      duration: 1min
+      ramp_time: 10s
+      astro_type: null
+      astro_offset_minutes: 0
+      level_2: null
+    "2": # Wochenende morgens (sonnenaufgangsbasiert)
+      weekdays: [SATURDAY, SUNDAY]
+      time: "08:00" # Rueckfallzeit
+      condition: fixed_if_after_astro # 08:00 verwenden, wenn nach Sonnenaufgang, sonst Sonnenaufgang
+      astro_type: sunrise
+      astro_offset_minutes: 30 # 30 Minuten nach Sonnenaufgang
+      target_channels: ["1_1"]
+      level: 0.5 # 50% Helligkeit
+      duration: 30min
+      ramp_time: 5s
+      level_2: null
 ```
 
 ---
@@ -579,20 +584,21 @@ action: homematicip_local.set_schedule
 data:
   device_id: abcdefg...
   schedule_data:
-    "1": # Werktag abends
-      weekdays: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY]
-      time: "18:00"
-      condition: fixed_time
-      target_channels: ["1_1"]
-      level: 1.0 # Ein (nur 0.0 oder 1.0 erlaubt!)
-      duration: 4h
-    "2": # Wochenende abends
-      weekdays: [SATURDAY, SUNDAY]
-      time: "17:00"
-      condition: fixed_time
-      target_channels: ["1_1"]
-      level: 1.0 # Ein
-      duration: 6h
+    entries:
+      "1": # Werktag abends
+        weekdays: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY]
+        time: "18:00"
+        condition: fixed_time
+        target_channels: ["1_1"]
+        level: 1.0 # Ein (nur 0.0 oder 1.0 erlaubt!)
+        duration: 4h
+      "2": # Wochenende abends
+        weekdays: [SATURDAY, SUNDAY]
+        time: "17:00"
+        condition: fixed_time
+        target_channels: ["1_1"]
+        level: 1.0 # Ein
+        duration: 6h
 ```
 
 ### Beispiel: Gartenbewässerungsventil
@@ -602,27 +608,28 @@ action: homematicip_local.set_schedule
 data:
   device_id: abcdefg...
   schedule_data:
-    "1": # Morgenbewaesserung an Werktagen
-      weekdays: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY]
-      time: "06:00"
-      condition: fixed_time
-      target_channels: ["1_1"]
-      level: 1.0 # Voll geöffnet
-      duration: 30min
-    "2": # Abendbewaesserung an Werktagen
-      weekdays: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY]
-      time: "18:00"
-      condition: fixed_time
-      target_channels: ["1_1"]
-      level: 1.0 # Voll geöffnet
-      duration: 30min
-    "3": # Wochenendbewaesserung
-      weekdays: [SATURDAY, SUNDAY]
-      time: "07:00"
-      condition: fixed_time
-      target_channels: ["1_1"]
-      level: 1.0 # Voll geöffnet
-      duration: 45min
+    entries:
+      "1": # Morgenbewaesserung an Werktagen
+        weekdays: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY]
+        time: "06:00"
+        condition: fixed_time
+        target_channels: ["1_1"]
+        level: 1.0 # Voll geöffnet
+        duration: 30min
+      "2": # Abendbewaesserung an Werktagen
+        weekdays: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY]
+        time: "18:00"
+        condition: fixed_time
+        target_channels: ["1_1"]
+        level: 1.0 # Voll geöffnet
+        duration: 30min
+      "3": # Wochenendbewaesserung
+        weekdays: [SATURDAY, SUNDAY]
+        time: "07:00"
+        condition: fixed_time
+        target_channels: ["1_1"]
+        level: 1.0 # Voll geöffnet
+        duration: 45min
 ```
 
 ### Beispiel: Lichtdimmer-Zeitplan
@@ -632,30 +639,32 @@ action: homematicip_local.set_schedule
 data:
   device_id: abcdefg...
   schedule_data:
-    "1": # Werktag morgens
-      weekdays: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY]
-      time: "06:00"
-      condition: fixed_time
-      target_channels: ["1_1"]
-      level: 0.3 # 30% Helligkeit
-      duration: 2h
-      ramp_time: 10s # Sanfter Übergang (nur für Lichter!)
-    "2": # Werktag abends
-      weekdays: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY]
-      time: "17:00"
-      condition: fixed_time
-      target_channels: ["1_1"]
-      level: 0.6 # 60% Helligkeit
-      duration: 5h
-      ramp_time: 10s
-    "3": # Spaetabends
-      weekdays: [SUNDAY, MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY, SATURDAY]
-      time: "22:00"
-      condition: fixed_time
-      target_channels: ["1_1"]
-      level: 0.2 # 20% Helligkeit
-      duration: 1h
-      ramp_time: 10s
+    entries:
+      "1": # Werktag morgens
+        weekdays: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY]
+        time: "06:00"
+        condition: fixed_time
+        target_channels: ["1_1"]
+        level: 0.3 # 30% Helligkeit
+        duration: 2h
+        ramp_time: 10s # Sanfter Übergang (nur für Lichter!)
+      "2": # Werktag abends
+        weekdays: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY]
+        time: "17:00"
+        condition: fixed_time
+        target_channels: ["1_1"]
+        level: 0.6 # 60% Helligkeit
+        duration: 5h
+        ramp_time: 10s
+      "3": # Spaetabends
+        weekdays:
+          [SUNDAY, MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY, SATURDAY]
+        time: "22:00"
+        condition: fixed_time
+        target_channels: ["1_1"]
+        level: 0.2 # 20% Helligkeit
+        duration: 1h
+        ramp_time: 10s
 ```
 
 ### Beispiel: Abdeckungs-/Jalousiezeitplan
@@ -665,27 +674,31 @@ action: homematicip_local.set_schedule
 data:
   device_id: abcdefg...
   schedule_data:
-    "1": # Morgens - Jalousien öffnen
-      weekdays: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY, SATURDAY, SUNDAY]
-      time: "07:00"
-      condition: fixed_time
-      target_channels: ["1_1"]
-      level: 1.0 # Voll geöffnet
-      level_2: 0.5 # Lamellen auf 50% (nur für Abdeckungen!)
-    "2": # Mittags - Teilbeschattung
-      weekdays: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY, SATURDAY, SUNDAY]
-      time: "12:00"
-      condition: fixed_time
-      target_channels: ["1_1"]
-      level: 0.7 # 70% geöffnet
-      level_2: 0.3 # Lamellen auf 30%
-    "3": # Abends - Jalousien schließen
-      weekdays: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY, SATURDAY, SUNDAY]
-      time: "21:00"
-      condition: fixed_time
-      target_channels: ["1_1"]
-      level: 0.0 # Geschlossen
-      level_2: 0.0 # Lamellen geschlossen
+    entries:
+      "1": # Morgens - Jalousien öffnen
+        weekdays:
+          [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY, SATURDAY, SUNDAY]
+        time: "07:00"
+        condition: fixed_time
+        target_channels: ["1_1"]
+        level: 1.0 # Voll geöffnet
+        level_2: 0.5 # Lamellen auf 50% (nur für Abdeckungen!)
+      "2": # Mittags - Teilbeschattung
+        weekdays:
+          [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY, SATURDAY, SUNDAY]
+        time: "12:00"
+        condition: fixed_time
+        target_channels: ["1_1"]
+        level: 0.7 # 70% geöffnet
+        level_2: 0.3 # Lamellen auf 30%
+      "3": # Abends - Jalousien schließen
+        weekdays:
+          [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY, SATURDAY, SUNDAY]
+        time: "21:00"
+        condition: fixed_time
+        target_channels: ["1_1"]
+        level: 0.0 # Geschlossen
+        level_2: 0.0 # Lamellen geschlossen
 ```
 
 ---

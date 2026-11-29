@@ -185,13 +185,14 @@ action: homematicip_local.set_schedule
 data:
   device_id: abcdefg...
   schedule_data:
-    "1":
-      weekdays: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY]
-      time: "18:00"
-      condition: fixed_time
-      target_channels: ["1_1"]
-      level: 1.0
-      duration: 4h
+    entries:
+      "1":
+        weekdays: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY]
+        time: "18:00"
+        condition: fixed_time
+        target_channels: ["1_1"]
+        level: 1.0
+        duration: 4h
 ```
 
 ### homematicip_local.get_schedule_profile

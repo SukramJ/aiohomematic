@@ -156,7 +156,8 @@ class SysvarValueChangeListener:
         if (client_id := self._client_id) is None:
             return
         self._client_id = None
-        with contextlib.suppress(BaseHomematicException, TimeoutError):
+        # any failure: the client is gone for us either way, and stop() must reach the scheduler stop
+        with contextlib.suppress(Exception):
             async with asyncio.timeout(VALUE_CHANGE_UNSUBSCRIBE_TIMEOUT):
                 await self._value_change_client.unsubscribe_value_changes(client_id=client_id)
 
@@ -182,7 +183,7 @@ class SysvarValueChangeListener:
             if result.lost > 0:  # buffer overflow: the oldest changes are gone
                 await self._resync()
 
-    def _log_failed_once(self, *, exc: BaseHomematicException, delay: float) -> None:
+    def _log_failed_once(self, *, exc: Exception, delay: float) -> None:
         """Log a failed subscribe or poll, once per failure period."""
         self._log_failure_once(
             message=i18n.tr(
@@ -232,7 +233,7 @@ class SysvarValueChangeListener:
                 continue
             except ValueChangeException as exc:
                 if exc.code == _CODE_UNKNOWN_CLIENT and not self._resubscribed:
-                    # expired, session replaced or ReGa restarted: new client, then resync
+                    # unknown client (expired, unsubscribed or bound to another session): new client, then resync
                     self._client_id = None
                     self._resubscribed = True
                     continue
@@ -250,6 +251,9 @@ class SysvarValueChangeListener:
                     delay = self._next_retry_delay()
                     self._log_failed_once(exc=exc, delay=delay)
             except BaseHomematicException as exc:  # timeout, no connection, auth, circuit breaker open
+                delay = self._next_retry_delay()
+                self._log_failed_once(exc=exc, delay=delay)
+            except Exception as exc:  # noqa: BLE001 - the background listener must never end on an unexpected error
                 delay = self._next_retry_delay()
                 self._log_failed_once(exc=exc, delay=delay)
             # A failed poll may still run on the backend and take changes; its client is

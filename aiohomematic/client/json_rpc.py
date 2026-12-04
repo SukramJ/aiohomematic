@@ -2551,9 +2551,17 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
         except (ClientError, OSError) as err:  # a timeout is an OSError
             self._mark_session_unverified()
             raise NoConnectionException(err) from err
+        except compat.JSONDecodeError as err:
+            raise ClientException(
+                i18n.tr(key="exception.client.json_rpc.value_change.malformed", method=method)
+            ) from err
         _LOGGER.debug("POST_VALUE_CHANGE: %s answered", method)
+        # a malformed answer must surface as a ClientException, never as a TypeError/KeyError/AttributeError
+        if not isinstance(json_response, dict) or _JsonKey.ERROR not in json_response:
+            raise ClientException(i18n.tr(key="exception.client.json_rpc.value_change.malformed", method=method))
         if error := json_response[_JsonKey.ERROR]:
-            code = int(error.get("code", 0))
+            if not isinstance(error, dict) or not isinstance(code := error.get("code", 0), int):
+                raise ClientException(i18n.tr(key="exception.client.json_rpc.value_change.malformed", method=method))
             message = str(error.get(_JsonKey.MESSAGE, ""))
             if code not in (404, 406, 409):
                 # anything else may be a dead session: renew before the next request
@@ -2564,7 +2572,7 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
                 i18n.tr(key="exception.client.json_rpc.value_change.error", method=method, code=code, message=message),
                 code=code,
             )
-        return json_response[_JsonKey.RESULT]
+        return json_response.get(_JsonKey.RESULT)
 
     def _record_rpc_error_incident(
         self,

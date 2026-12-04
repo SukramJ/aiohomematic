@@ -25,6 +25,7 @@
   "exception.client.json_post.no_session": "ClientSession nicht initialisiert",
   "exception.client.json_rpc.circuit_open": "Circuit Breaker ist offen für {url} - Anfragen werden vorübergehend blockiert",
   "exception.client.json_rpc.value_change.error": "{method} fehlgeschlagen: {code} {message}",
+  "exception.client.json_rpc.value_change.malformed": "Fehlerhafte Antwort auf {method}",
   "exception.client.json_rpc.value_change.methods_unknown": "Die vom Backend unterstützten Methoden sind unbekannt",
   "exception.client.parameter.not_found": "Parameter {parameter} wurde nicht gefunden: {interface_id}/{channel_address}/{paramset_key}",
   "exception.client.parameter.operation_unsupported": "Parameter {parameter} unterstützt die angeforderte Operation {operation} nicht",

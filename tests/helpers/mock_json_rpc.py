@@ -46,9 +46,10 @@ class MockJsonRpc:
         self._site: web.TCPSite | None = None
         self._session_id: str = "sess-1234"
         # Optional overrides for tests: the method names system.listMethods answers with,
-        # per-method async handlers (params -> full JSON-RPC response) and a log of all requests.
+        # per-method async handlers (params -> full JSON-RPC response, or a raw aiohttp response
+        # for malformed answers) and a log of all requests.
         self.listed_methods: tuple[str, ...] | None = None
-        self.handlers: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = {}
+        self.handlers: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any] | web.StreamResponse]]] = {}
         self.requests: list[dict[str, Any]] = []
 
     async def start(self, host: str = "127.0.0.1", port: int = 0) -> str:
@@ -81,7 +82,9 @@ class MockJsonRpc:
         response: dict[str, Any]
         self.requests.append(payload)
         if (handler := self.handlers.get(method)) is not None:
-            response = await handler(params)
+            if isinstance(handled := await handler(params), web.StreamResponse):
+                return handled
+            response = handled
         elif method == "Session.login":
             # Validate presence of credentials
             if params.get("username") is None:

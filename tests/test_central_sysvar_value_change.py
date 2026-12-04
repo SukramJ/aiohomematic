@@ -8,6 +8,7 @@ import logging
 from types import SimpleNamespace
 from typing import Any, cast
 
+from pydantic import ValidationError
 import pytest
 
 from aiohomematic.central import sysvar_value_change as svc
@@ -48,6 +49,7 @@ class _FakeValueChangeClient(SysvarValueChangeClientProtocol):
         self.get_values_results: list[SysvarValueChanges | Exception] = []
         self.poll_queue: asyncio.Queue[SysvarValueChanges | Exception] = asyncio.Queue()
         self.polls_waiting = 0
+        self.unsubscribe_error: Exception | None = None
         self._next_id = 0
 
     async def get_subscribed_values(self, *, client_id: str) -> SysvarValueChanges:
@@ -86,6 +88,8 @@ class _FakeValueChangeClient(SysvarValueChangeClientProtocol):
 
     async def unsubscribe_value_changes(self, *, client_id: str) -> bool:
         self.log.append(("unsubscribe", client_id))
+        if self.unsubscribe_error is not None:
+            raise self.unsubscribe_error
         return True
 
 
@@ -472,3 +476,57 @@ async def test_structure_scan_rate_limited(harness: _Harness, monkeypatch: pytes
     harness.client.poll_queue.put_nowait(_changes(("77", 3)))
     await _wait_until(lambda: len(harness.calls("poll")) == 4)
     assert len(harness.calls("fetch_sysvar_data")) == 2
+
+
+async def test_unexpected_exception_backs_off_and_resubscribes(
+    harness: _Harness, sleeps: list[float], caplog: pytest.LogCaptureFixture
+) -> None:
+    """A non-Homematic exception from a poll does not end the listener: discard, backoff, resubscribe."""
+    caplog.set_level(logging.INFO, logger=_LOGGER_NAME)
+    harness.client.poll_queue.put_nowait(RuntimeError("boom"))
+    await harness.listener.start()
+    await _wait_until(lambda: harness.client.polls_waiting == 1 and len(harness.calls("subscribe")) == 2)
+    task = harness.listener._task
+    assert task is not None
+    assert not task.done()
+    assert harness.calls("unsubscribe") == [("unsubscribe", "c1")]
+    assert _backoff_sleeps(sleeps) == [_RETRY_INITIAL]
+    assert len(_records(caplog, logging.WARNING)) == 1
+
+
+async def test_stop_survives_unsubscribe_error(harness: _Harness) -> None:
+    """A non-Homematic exception from unsubscribe does not leave stop()."""
+    harness.client.unsubscribe_error = RuntimeError("boom")
+    await harness.listener.start()
+    await _wait_until(lambda: harness.client.polls_waiting == 1)
+    await harness.listener.stop()
+    assert harness.calls("unsubscribe") == [("unsubscribe", "c1")]
+    assert not harness.listener.is_active
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"sysvar_value_change_max_wait_ms": 0},
+        {"sysvar_value_change_max_wait_ms": 999},
+        {"sysvar_value_change_max_wait_ms": 60001},
+        {"sysvar_value_change_min_wait_ms": -1},
+    ],
+)
+def test_schedule_timer_config_rejects_wait_out_of_range(kwargs: dict[str, int]) -> None:
+    """MaxWait outside 1000..60000 ms and a negative minWait are rejected."""
+    with pytest.raises(ValidationError):
+        ScheduleTimerConfig(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"sysvar_value_change_max_wait_ms": 1000},
+        {"sysvar_value_change_max_wait_ms": 60000},
+        {"sysvar_value_change_min_wait_ms": 0},
+    ],
+)
+def test_schedule_timer_config_accepts_wait_bounds(kwargs: dict[str, int]) -> None:
+    """The bounds themselves are accepted."""
+    ScheduleTimerConfig(**kwargs)

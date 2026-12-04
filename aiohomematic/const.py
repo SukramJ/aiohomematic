@@ -17,7 +17,7 @@ import sys
 from types import MappingProxyType
 from typing import Any, Final, NamedTuple, Required, TypeAlias, TypedDict
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field as PydanticField
 
 VERSION: Final = "2026.12.2"
 
@@ -216,10 +216,14 @@ class ScheduleTimerConfig(BaseModel):
     sys_scan_interval: int = 30
     """Interval for system variable and program scans (default: 30s)."""
 
-    sysvar_value_change_max_wait_ms: int = 30000
-    """Time a ValueChange.poll waits for changes (default: 30000 ms, the CCU caps it at 60000)."""
+    sysvar_value_change_max_wait_ms: int = PydanticField(default=30000, ge=1000, le=60000)
+    """
+    Time a ValueChange.poll waits for changes (default: 30000 ms, 1000..60000).
 
-    sysvar_value_change_min_wait_ms: int = 250
+    The CCU caps it at 60000 and lets a client expire after about twice this time without a poll.
+    """
+
+    sysvar_value_change_min_wait_ms: int = PydanticField(default=250, ge=0)
     """Time a ValueChange.poll collects further changes after the first one (default: 250 ms)."""
 
     system_update_check_interval: int = 14400  # 4h

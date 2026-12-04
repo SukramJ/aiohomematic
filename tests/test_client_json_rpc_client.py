@@ -9,7 +9,7 @@ from datetime import datetime
 import logging
 from typing import Any, Final, Self
 
-from aiohttp import ClientConnectorCertificateError, ClientSession, ContentTypeError, ServerDisconnectedError
+from aiohttp import ClientConnectorCertificateError, ClientSession, ContentTypeError, ServerDisconnectedError, web
 from aiohttp.client_exceptions import ClientConnectorError, ClientError, ClientOSError
 import pytest
 
@@ -3300,6 +3300,37 @@ class TestJsonRpcValueChange:
         assert answers == []
         list_calls = [r for r in srv.requests if r["method"] == "system.listMethods"]
         assert len(list_calls) == 2
+        await client.stop()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("body", "content_type"),
+        [
+            ("null", "application/json"),  # empty JSON value
+            ("{not json", "application/json"),  # undecodable, even after control-char sanitising
+            ('{"result": {"changes": [], "lost": 0}}', "application/json"),  # no error key
+            ('["error", "result"]', "application/json"),  # not an object
+            ('{"error": "boom", "result": null}', "application/json"),  # error is not an object
+        ],
+    )
+    async def test_malformed_answer_raises_client_exception(
+        self,
+        mock_json_rpc_server: tuple[MockJsonRpc, str],
+        aiohttp_session: ClientSession,
+        body: str,
+        content_type: str,
+    ) -> None:
+        """A malformed ValueChange answer raises ClientException, never a non-Homematic exception."""
+        srv, base_url = mock_json_rpc_server
+        srv.listed_methods = _ALL_JSON_RPC_METHODS
+
+        async def poll(params: dict[str, Any]) -> web.Response:
+            return web.Response(text=body, content_type=content_type)
+
+        srv.handlers["ValueChange.poll"] = poll
+        client = self._client(base_url=base_url, aiohttp_session=aiohttp_session)
+        with pytest.raises(ClientException):
+            await client.poll_value_changes(client_id="c1", max_wait_ms=1000)
         await client.stop()
 
     @pytest.mark.asyncio

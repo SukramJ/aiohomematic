@@ -78,6 +78,7 @@ from aiohomematic.const import (
     RENAME_SYSVAR_BY_NAME,
     TIMEOUT,
     UTF_8,
+    VALUE_CHANGE_POLL_TIMEOUT_MARGIN,
     AlarmMessageData,
     BackupStatus,
     BackupStatusData,
@@ -97,6 +98,8 @@ from aiohomematic.const import (
     SystemInformation,
     SystemUpdateData,
     SystemVariableData,
+    SysvarValueChange,
+    SysvarValueChanges,
 )
 from aiohomematic.exceptions import (
     AuthFailure,
@@ -106,8 +109,9 @@ from aiohomematic.exceptions import (
     InternalBackendException,
     NoConnectionException,
     UnsupportedException,
+    ValueChangeException,
 )
-from aiohomematic.interfaces import IncidentRecorderProtocol
+from aiohomematic.interfaces import IncidentRecorderProtocol, SysvarValueChangeClientProtocol
 from aiohomematic.model.support import convert_value
 from aiohomematic.property_decorators import DelegatedProperty
 from aiohomematic.store.persistent import SessionRecorder
@@ -284,11 +288,13 @@ class _JsonKey(StrEnum):
     ACTION = "action"
     ADDRESS = "address"
     AVAILABLE_FIRMWARE = "available_firmware"
+    CHANGES = "changes"
     CHANNELS = "channels"
     CHANNEL_ADDRESS = "channelAddress"
     CHANNEL_IDS = "channelIds"
     CHN_ID = "chnID"
     CHECK_SCRIPT_AVAILABLE = "check_script_available"
+    CLIENT = "client"
     COUNTER = "counter"
     CURRENT_FIRMWARE = "current_firmware"
     DESCRIPTION = "description"
@@ -313,10 +319,13 @@ class _JsonKey(StrEnum):
     LAST_EXECUTE_TIME = "lastExecuteTime"
     LAST_TIMESTAMP = "last_timestamp"
     LAST_TRIGGER = "last_trigger"
+    LOST = "lost"
     MAX_VALUE = "maxValue"
+    MAX_WAIT = "maxWait"
     MESSAGE = "message"
     MESSAGE_ID = "message_id"
     MIN_VALUE = "minValue"
+    MIN_WAIT = "minWait"
     MODE = "mode"
     NAME = "name"
     ON = "on"
@@ -396,6 +405,10 @@ class _JsonRpcMethod(StrEnum):
     SYSVAR_GET_VALUE_BY_NAME = "SysVar.getValueByName"
     SYSVAR_SET_BOOL = "SysVar.setBool"
     SYSVAR_SET_FLOAT = "SysVar.setFloat"
+    VALUE_CHANGE_GET_VALUES = "ValueChange.getValues"
+    VALUE_CHANGE_POLL = "ValueChange.poll"
+    VALUE_CHANGE_SUBSCRIBE = "ValueChange.subscribe"
+    VALUE_CHANGE_UNSUBSCRIBE = "ValueChange.unsubscribe"
 
 
 # Methods allowed through even when circuit breaker is open (session management)
@@ -403,6 +416,18 @@ _CIRCUIT_BREAKER_BYPASS_METHODS: Final = (
     _JsonRpcMethod.SESSION_LOGIN,
     _JsonRpcMethod.SESSION_LOGOUT,
     _JsonRpcMethod.SESSION_RENEW,
+)
+
+# Optional long-polling methods for system variable values (opt-in, OptionalSettings.SYSVAR_VALUE_CHANGE).
+# They are sent through _post_value_change only, never through _do_post, and a backend without them
+# is not reported by _check_supported_methods.
+_VALUE_CHANGE_METHODS: Final = frozenset(
+    {
+        _JsonRpcMethod.VALUE_CHANGE_GET_VALUES,
+        _JsonRpcMethod.VALUE_CHANGE_POLL,
+        _JsonRpcMethod.VALUE_CHANGE_SUBSCRIBE,
+        _JsonRpcMethod.VALUE_CHANGE_UNSUBSCRIBE,
+    }
 )
 
 # Read-only methods that are sent once more when the server drops the connection mid-request.
@@ -454,7 +479,7 @@ _RETRY_ON_DISCONNECT_SCRIPTS: Final = frozenset(
 )
 
 
-class AioJsonRpcAioHttpClient(LogContextMixin):
+class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
     """Connection to CCU JSON-RPC Server."""
 
     def __init__(
@@ -474,7 +499,8 @@ class AioJsonRpcAioHttpClient(LogContextMixin):
     ) -> None:
         """Session setup."""
         self._client_session: Final = (
-            ClientSession(connector=TCPConnector(limit=MAX_CONCURRENT_HTTP_SESSIONS))
+            # One connection more than the request semaphore allows: the slot for a waiting ValueChange.poll.
+            ClientSession(connector=TCPConnector(limit=MAX_CONCURRENT_HTTP_SESSIONS + 1))
             if client_session is None
             else client_session
         )
@@ -502,6 +528,7 @@ class AioJsonRpcAioHttpClient(LogContextMixin):
         self._supported_methods: tuple[str, ...] | None = None
         self._http_session_semaphore: Final = Semaphore(value=MAX_CONCURRENT_HTTP_SESSIONS)
         self._session_lock: Final = asyncio.Lock()
+        self._value_change_poll_lock: Final = asyncio.Lock()
 
         # Login rate limiting state
         self._failed_login_attempts: int = 0
@@ -1351,6 +1378,15 @@ class AioJsonRpcAioHttpClient(LogContextMixin):
 
         return tuple(messages)
 
+    async def get_subscribed_values(self, *, client_id: str) -> SysvarValueChanges:
+        """Return the current values of all system variables of a ValueChange client."""
+        result = await self._post_value_change(
+            method=_JsonRpcMethod.VALUE_CHANGE_GET_VALUES,
+            params={str(_JsonKey.CLIENT): client_id},
+            http_timeout=TIMEOUT,
+        )
+        return _convert_value_changes(result=result)
+
     async def get_suppressed_service_messages(
         self,
         *,
@@ -1513,6 +1549,20 @@ class AioJsonRpcAioHttpClient(LogContextMixin):
         else:
             return session_id is not None
 
+    async def is_value_change_supported(self) -> bool:
+        """
+        Return True if the backend lists all ValueChange.* methods.
+
+        An empty method list means the fetch failed (_get_supported_methods returns () on
+        any error), not that the backend offers nothing: it is fetched again, and if it
+        stays empty a ClientException is raised instead of answering False.
+        """
+        if not self._supported_methods:
+            self._supported_methods = await self._get_supported_methods()
+        if not self._supported_methods:
+            raise ClientException(i18n.tr(key="exception.client.json_rpc.value_change.methods_unknown"))
+        return all(method in self._supported_methods for method in _VALUE_CHANGE_METHODS)
+
     async def list_devices(self, *, interface: Interface) -> tuple[DeviceDescription, ...]:
         """List devices from the backend."""
         devices: tuple[DeviceDescription, ...] = ()
@@ -1538,6 +1588,16 @@ class AioJsonRpcAioHttpClient(LogContextMixin):
             await self._do_logout(session_id=self._session_id)
         except BaseHomematicException:
             _LOGGER.debug("LOGOUT: logout failed")
+
+    async def poll_value_changes(self, *, client_id: str, max_wait_ms: int) -> SysvarValueChanges:
+        """Wait for value changes of a ValueChange client. Never runs twice at the same time."""
+        async with self._value_change_poll_lock:
+            result = await self._post_value_change(
+                method=_JsonRpcMethod.VALUE_CHANGE_POLL,
+                params={str(_JsonKey.CLIENT): client_id},
+                http_timeout=max_wait_ms / 1000 + VALUE_CHANGE_POLL_TIMEOUT_MARGIN,
+            )
+        return _convert_value_changes(result=result)
 
     async def put_paramset(
         self,
@@ -1742,6 +1802,18 @@ class AioJsonRpcAioHttpClient(LogContextMixin):
         if self._is_internal_session:
             await self._client_session.close()
 
+    async def subscribe_value_changes(self, *, max_wait_ms: int, min_wait_ms: int) -> str:
+        """Register a ValueChange client for the values of all system variables and return its id."""
+        result = await self._post_value_change(
+            method=_JsonRpcMethod.VALUE_CHANGE_SUBSCRIBE,
+            params={str(_JsonKey.MAX_WAIT): max_wait_ms, str(_JsonKey.MIN_WAIT): min_wait_ms},
+            http_timeout=TIMEOUT,
+        )
+        try:
+            return str(result[_JsonKey.CLIENT])
+        except (KeyError, TypeError) as exc:
+            raise ClientException(exc) from exc
+
     async def suppress_service_message(
         self,
         *,
@@ -1815,11 +1887,24 @@ class AioJsonRpcAioHttpClient(LogContextMixin):
 
         return False
 
+    async def unsubscribe_value_changes(self, *, client_id: str) -> bool:
+        """Unregister a ValueChange client."""
+        result = await self._post_value_change(
+            method=_JsonRpcMethod.VALUE_CHANGE_UNSUBSCRIBE,
+            params={str(_JsonKey.CLIENT): client_id},
+            http_timeout=TIMEOUT,
+        )
+        return result is True
+
     async def _check_supported_methods(self) -> bool:
         """Check, if all required api methods are supported by the backend."""
         if self._supported_methods is None:
             self._supported_methods = await self._get_supported_methods()
-        if unsupported_methods := tuple(method for method in _JsonRpcMethod if method not in self._supported_methods):
+        if unsupported_methods := tuple(
+            method
+            for method in _JsonRpcMethod
+            if method not in _VALUE_CHANGE_METHODS and method not in self._supported_methods
+        ):
             _LOGGER.warning(  # i18n-log: ignore
                 "CHECK_SUPPORTED_METHODS: methods not supported by the backend: %s",
                 ", ".join(unsupported_methods),
@@ -2426,6 +2511,61 @@ class AioJsonRpcAioHttpClient(LogContextMixin):
 
         return response
 
+    async def _post_value_change(
+        self, *, method: _JsonRpcMethod, params: Mapping[str, Any], http_timeout: float
+    ) -> Any:
+        """
+        Send a ValueChange.* request and return its result.
+
+        Separate from _do_post on purpose: no request semaphore (a waiting poll must not
+        take a slot), no shield (a cancelled poll closes its connection), no retry, an own
+        timeout, typed params, no circuit breaker accounting, no incident, no session
+        recording, and the error code is kept.
+        """
+        if not await self.is_value_change_supported():
+            raise UnsupportedException(i18n.tr(key="exception.client.json_post.method_unsupported", method=method))
+        if not self._circuit_breaker.is_available:
+            raise CircuitBreakerOpenException(i18n.tr(key="exception.client.json_rpc.circuit_open", url=self._url))
+        await self._login_or_renew()
+        if not (session_id := self._session_id):
+            raise ClientException(i18n.tr(key="exception.client.json_post.login_failed"))
+        payload = compat.dumps(
+            obj={
+                "method": method,
+                "params": {str(_JsonKey.SESSION_ID): session_id, **params},
+                "jsonrpc": "1.1",
+                "id": 0,
+            }
+        )
+        try:
+            async with self._client_session.post(
+                url=self._url,
+                data=payload,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(payload))},
+                timeout=ClientTimeout(total=http_timeout),
+                ssl=self._tls_context,
+            ) as response:
+                if response.status != 200:
+                    raise ClientException(i18n.tr(key="exception.client.json_post.http_status", status=response.status))
+                json_response = await self._get_json_reponse(response=response)
+        except (ClientError, OSError) as err:  # a timeout is an OSError
+            self._mark_session_unverified()
+            raise NoConnectionException(err) from err
+        _LOGGER.debug("POST_VALUE_CHANGE: %s answered", method)
+        if error := json_response[_JsonKey.ERROR]:
+            code = int(error.get("code", 0))
+            message = str(error.get(_JsonKey.MESSAGE, ""))
+            if code not in (404, 406, 409):
+                # anything else may be a dead session: renew before the next request
+                self._mark_session_unverified()
+            if message.startswith("access denied") or code in (401, -32001):
+                raise AuthFailure(message)
+            raise ValueChangeException(
+                i18n.tr(key="exception.client.json_rpc.value_change.error", method=method, code=code, message=message),
+                code=code,
+            )
+        return json_response[_JsonKey.RESULT]
+
     def _record_rpc_error_incident(
         self,
         *,
@@ -2536,6 +2676,20 @@ class AioJsonRpcAioHttpClient(LogContextMixin):
                 raise
             _LOGGER.debug("POST: %s lost the connection (%s), sending it once more", method, err)
         return await asyncio.shield(post_call())
+
+
+def _convert_value_changes(*, result: Any) -> SysvarValueChanges:
+    """Convert the answer of ValueChange.poll or ValueChange.getValues."""
+    try:
+        return SysvarValueChanges(
+            changes=tuple(
+                SysvarValueChange(vid=str(change[_JsonKey.ID]), value=change[_JsonKey.VALUE])
+                for change in result[_JsonKey.CHANGES]
+            ),
+            lost=int(result[_JsonKey.LOST]),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ClientException(exc) from exc
 
 
 def _determine_ccu_type(*, product: str) -> CCUType:

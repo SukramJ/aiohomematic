@@ -87,6 +87,8 @@ Protocol Categories
 
     - `HubDataFetcherProtocol`: Fetch hub data
     - `HubDataPointManagerProtocol`: Manage hub data points
+    - `SysvarValueChangeSinkProtocol`: Apply pushed system variable values
+    - `SysvarValueChangeClientProtocol`: ValueChange.* long polling of system variable values
 
 **Task Scheduling:**
     Protocols for async task management.
@@ -186,6 +188,7 @@ from aiohomematic.interfaces.central import (
     LinkFacadeProtocol,
     MetricsProviderProtocol,
     SystemInfoProviderProtocol,
+    SysvarValueChangeSinkProtocol,
 )
 from aiohomematic.interfaces.client import (
     # Client sub-protocols
@@ -210,6 +213,7 @@ from aiohomematic.interfaces.client import (
     PingPongTrackerProtocol,
     PrimaryClientProviderProtocol,
     SessionRecorderProviderProtocol,
+    SysvarValueChangeClientProtocol,
 )
 from aiohomematic.interfaces.coordinators import CoordinatorProviderProtocol
 from aiohomematic.interfaces.custom import (
@@ -311,6 +315,8 @@ __all__ = [
     # Hub operations
     "HubDataFetcherProtocol",
     "HubDataPointManagerProtocol",
+    "SysvarValueChangeClientProtocol",
+    "SysvarValueChangeSinkProtocol",
     # Incident recording
     "IncidentRecorderProtocol",
     # Log context

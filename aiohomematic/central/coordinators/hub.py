@@ -20,7 +20,7 @@ from typing import Any, Final
 
 from aiohomematic import i18n
 from aiohomematic.central.events.internal import ProgramExecutedEvent
-from aiohomematic.const import DataPointCategory, Interface, ProgramTrigger
+from aiohomematic.const import DataPointCategory, Interface, ProgramTrigger, SysvarValueChange
 from aiohomematic.decorators import inspector
 from aiohomematic.interfaces import (
     CentralInfoProtocol,
@@ -37,6 +37,7 @@ from aiohomematic.interfaces import (
     ParameterVisibilityProviderProtocol,
     ParamsetDescriptionProviderProtocol,
     PrimaryClientProviderProtocol,
+    SysvarValueChangeSinkProtocol,
     TaskSchedulerProtocol,
 )
 from aiohomematic.interfaces.central import HealthTrackerProtocol
@@ -56,7 +57,7 @@ from aiohomematic.property_decorators import DelegatedProperty
 _LOGGER: Final = logging.getLogger(__name__)
 
 
-class HubCoordinator(HubDataFetcherProtocol, HubDataPointManagerProtocol):
+class HubCoordinator(HubDataFetcherProtocol, HubDataPointManagerProtocol, SysvarValueChangeSinkProtocol):
     """Coordinator for hub-level data points (programs and system variables)."""
 
     __slots__ = (
@@ -138,6 +139,7 @@ class HubCoordinator(HubDataFetcherProtocol, HubDataPointManagerProtocol):
     install_mode_dps: Final = DelegatedProperty[Mapping[Interface, InstallModeDpType]](path="_hub.install_mode_dps")
     metrics_dps: Final = DelegatedProperty[MetricsDpType | None](path="_hub.metrics_dps")
     service_messages_dp: Final = DelegatedProperty[HmServiceMessagesSensor | None](path="_hub.service_messages_dp")
+    sysvar_scan_generation: Final = DelegatedProperty[int](path="_hub.sysvar_scan_generation")
     update_dp: Final = DelegatedProperty[HmUpdate | None](path="_hub.update_dp")
 
     @property
@@ -193,6 +195,10 @@ class HubCoordinator(HubDataFetcherProtocol, HubDataPointManagerProtocol):
             )
 
             self._state_path_to_name[sysvar_data_point.state_path] = sysvar_data_point.vid
+
+    def apply_sysvar_value_changes(self, *, changes: tuple[SysvarValueChange, ...]) -> frozenset[str]:
+        """Write pushed system variable values to their data points; return the ids without a data point."""
+        return self._hub.apply_sysvar_value_changes(changes=changes)
 
     def create_install_mode_dps(self) -> Mapping[Interface, InstallModeDpType]:
         """

@@ -2,6 +2,7 @@
 # Copyright (c) 2021-2026
 """Lightweight aiohttp-based JSON-RPC mock used in tests."""
 
+from collections.abc import Awaitable, Callable
 from typing import Any, Final
 
 from aiohttp import web
@@ -44,6 +45,11 @@ class MockJsonRpc:
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
         self._session_id: str = "sess-1234"
+        # Optional overrides for tests: the method names system.listMethods answers with,
+        # per-method async handlers (params -> full JSON-RPC response) and a log of all requests.
+        self.listed_methods: tuple[str, ...] | None = None
+        self.handlers: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = {}
+        self.requests: list[dict[str, Any]] = []
 
     async def start(self, host: str = "127.0.0.1", port: int = 0) -> str:
         """Start the aiohttp server on a host/port and return the base URL."""
@@ -73,7 +79,10 @@ class MockJsonRpc:
         method: str = payload.get("method")
         params: dict[str, Any] = payload.get("params") or {}
         response: dict[str, Any]
-        if method == "Session.login":
+        self.requests.append(payload)
+        if (handler := self.handlers.get(method)) is not None:
+            response = await handler(params)
+        elif method == "Session.login":
             # Validate presence of credentials
             if params.get("username") is None:
                 response = {"error": {"message": "missing username"}, "result": None}
@@ -84,7 +93,10 @@ class MockJsonRpc:
         elif method == "system.listMethods":
             response = {
                 "error": None,
-                "result": [{"name": name} for name in self.SUPPORTED_METHODS],
+                "result": [
+                    {"name": name}
+                    for name in (self.listed_methods if self.listed_methods is not None else self.SUPPORTED_METHODS)
+                ],
             }
         elif method == "CCU.getAuthEnabled":
             response = {"error": None, "result": True}

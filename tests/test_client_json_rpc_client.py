@@ -4,6 +4,7 @@
 
 import asyncio
 from collections.abc import Mapping
+import contextlib
 from datetime import datetime
 import logging
 from typing import Any, Final, Self
@@ -13,8 +14,10 @@ from aiohttp.client_exceptions import ClientConnectorError, ClientError, ClientO
 import pytest
 
 from aiohomematic import central as hmcu, compat, i18n
-from aiohomematic.client import AioJsonRpcAioHttpClient
+from aiohomematic.client import AioJsonRpcAioHttpClient, json_rpc as json_rpc_module
 from aiohomematic.client.json_rpc import (
+    _VALUE_CHANGE_METHODS,
+    _convert_value_changes,
     _extract_message_code,
     _get_params,
     _JsonKey,
@@ -24,6 +27,7 @@ from aiohomematic.client.json_rpc import (
     _sanitize_json_control_chars,
 )
 from aiohomematic.const import (
+    MAX_CONCURRENT_HTTP_SESSIONS,
     UTF_8,
     DescriptionMarker,
     HubValueType,
@@ -31,6 +35,8 @@ from aiohomematic.const import (
     ParamsetKey,
     RegaScript,
     ServiceMessageType,
+    SysvarValueChange,
+    SysvarValueChanges,
 )
 from aiohomematic.exceptions import (
     AuthFailure,
@@ -38,8 +44,11 @@ from aiohomematic.exceptions import (
     InternalBackendException,
     NoConnectionException,
     UnsupportedException,
+    ValueChangeException,
 )
 from aiohomematic.support import cleanup_text_from_html_tags
+
+from tests.helpers.mock_json_rpc import MockJsonRpc
 
 _MISMATCH_LOG_KEY = "log.client.json_rpc.get_all_system_variables.type_mismatch"
 
@@ -3093,3 +3102,379 @@ class TestMessageCodeResolution:
         """Prefer the CCU's value-list entry, then the code, then the raw value."""
         i18n.set_locale(locale="en")
         assert _resolve_message_display_name(message_code=message_code, value=value, value_text=value_text) == expected
+
+
+_ALL_JSON_RPC_METHODS: Final = tuple(str(method) for method in _JsonRpcMethod)
+_WITHOUT_VALUE_CHANGE_METHODS: Final = tuple(
+    method for method in _ALL_JSON_RPC_METHODS if method not in {str(m) for m in _VALUE_CHANGE_METHODS}
+)
+
+
+class TestJsonRpcValueChange:
+    """Test the ValueChange.* long-polling methods of the JSON-RPC client."""
+
+    @staticmethod
+    def _client(*, base_url: str, aiohttp_session: ClientSession) -> AioJsonRpcAioHttpClient:
+        return AioJsonRpcAioHttpClient(
+            username="user",
+            password="pass",
+            device_url=base_url,
+            connection_state=hmcu.CentralConnectionState(),
+            client_session=aiohttp_session,
+            tls=False,
+        )
+
+    @staticmethod
+    def _result(result: Any) -> dict[str, Any]:
+        return {"error": None, "result": result}
+
+    @pytest.mark.asyncio
+    async def test_access_denied_raises_auth_failure(
+        self, mock_json_rpc_server: tuple[MockJsonRpc, str], aiohttp_session: ClientSession
+    ) -> None:
+        """An 'access denied' error raises AuthFailure and marks the session unverified."""
+        srv, base_url = mock_json_rpc_server
+        srv.listed_methods = _ALL_JSON_RPC_METHODS
+
+        async def poll(params: dict[str, Any]) -> dict[str, Any]:
+            return {"error": {"name": "JSONRPCError", "code": 501, "message": "access denied (sess)"}, "result": None}
+
+        srv.handlers["ValueChange.poll"] = poll
+        client = self._client(base_url=base_url, aiohttp_session=aiohttp_session)
+        await client.is_value_change_supported()
+        assert client._last_session_id_refresh is not None
+        with pytest.raises(AuthFailure):
+            await client.poll_value_changes(client_id="c1", max_wait_ms=1000)
+        assert client._last_session_id_refresh is None
+        await client.stop()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_poll_releases_lock(
+        self, mock_json_rpc_server: tuple[MockJsonRpc, str], aiohttp_session: ClientSession
+    ) -> None:
+        """A cancelled poll releases the poll lock."""
+        srv, base_url = mock_json_rpc_server
+        srv.listed_methods = _ALL_JSON_RPC_METHODS
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def poll(params: dict[str, Any]) -> dict[str, Any]:
+            entered.set()
+            await release.wait()
+            return self._result({"changes": [], "lost": 0})
+
+        srv.handlers["ValueChange.poll"] = poll
+        client = self._client(base_url=base_url, aiohttp_session=aiohttp_session)
+        try:
+            task = asyncio.create_task(client.poll_value_changes(client_id="c1", max_wait_ms=5000))
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert client._value_change_poll_lock.locked()
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            assert task.cancelled()
+            assert not client._value_change_poll_lock.locked()
+        finally:
+            release.set()
+            await client.stop()
+
+    @pytest.mark.asyncio
+    async def test_check_supported_methods_ignores_value_change_methods(
+        self,
+        mock_json_rpc_server: tuple[MockJsonRpc, str],
+        aiohttp_session: ClientSession,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A backend without only the ValueChange.* methods is not reported."""
+        srv, base_url = mock_json_rpc_server
+        srv.listed_methods = _WITHOUT_VALUE_CHANGE_METHODS
+        client = self._client(base_url=base_url, aiohttp_session=aiohttp_session)
+        with caplog.at_level(logging.WARNING):
+            assert await client._check_supported_methods() is True
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert await client.is_value_change_supported() is False
+        await client.stop()
+
+    def test_convert_value_changes_malformed(self) -> None:
+        """A result without changes or lost raises ClientException."""
+        with pytest.raises(ClientException):
+            _convert_value_changes(result={"lost": 0})
+        with pytest.raises(ClientException):
+            _convert_value_changes(result={"changes": []})
+        with pytest.raises(ClientException):
+            _convert_value_changes(result={"changes": [{"value": 1}], "lost": 0})
+        with pytest.raises(ClientException):
+            _convert_value_changes(result=None)
+
+    @pytest.mark.parametrize("code", [404, 406, 409])
+    @pytest.mark.asyncio
+    async def test_error_code_keeps_session(
+        self, mock_json_rpc_server: tuple[MockJsonRpc, str], aiohttp_session: ClientSession, code: int
+    ) -> None:
+        """Error codes 404, 406 and 409 raise ValueChangeException and keep the session verified."""
+        srv, base_url = mock_json_rpc_server
+        srv.listed_methods = _ALL_JSON_RPC_METHODS
+
+        async def poll(params: dict[str, Any]) -> dict[str, Any]:
+            return {"error": {"name": "JSONRPCError", "code": code, "message": "nope"}, "result": None}
+
+        srv.handlers["ValueChange.poll"] = poll
+        client = self._client(base_url=base_url, aiohttp_session=aiohttp_session)
+        with pytest.raises(ValueChangeException) as exc_info:
+            await client.poll_value_changes(client_id="c1", max_wait_ms=1000)
+        assert exc_info.value.code == code
+        assert client._last_session_id_refresh is not None
+        await client.stop()
+
+    @pytest.mark.asyncio
+    async def test_get_subscribed_values_and_unsubscribe(
+        self, mock_json_rpc_server: tuple[MockJsonRpc, str], aiohttp_session: ClientSession
+    ) -> None:
+        """GetValues is converted like a poll; unsubscribe returns True only for a True result."""
+        srv, base_url = mock_json_rpc_server
+        srv.listed_methods = _ALL_JSON_RPC_METHODS
+
+        async def get_values(params: dict[str, Any]) -> dict[str, Any]:
+            return self._result({"changes": [{"id": "7", "value": 3}], "lost": 0})
+
+        async def unsubscribe(params: dict[str, Any]) -> dict[str, Any]:
+            return self._result(params["client"] == "c1")
+
+        srv.handlers["ValueChange.getValues"] = get_values
+        srv.handlers["ValueChange.unsubscribe"] = unsubscribe
+        client = self._client(base_url=base_url, aiohttp_session=aiohttp_session)
+        assert await client.get_subscribed_values(client_id="c1") == SysvarValueChanges(
+            changes=(SysvarValueChange(vid="7", value=3),), lost=0
+        )
+        assert await client.unsubscribe_value_changes(client_id="c1") is True
+        assert await client.unsubscribe_value_changes(client_id="other") is False
+        await client.stop()
+
+    @pytest.mark.asyncio
+    async def test_is_value_change_supported(
+        self, mock_json_rpc_server: tuple[MockJsonRpc, str], aiohttp_session: ClientSession
+    ) -> None:
+        """Supported only when system.listMethods lists all four ValueChange.* methods."""
+        srv, base_url = mock_json_rpc_server
+        srv.listed_methods = _ALL_JSON_RPC_METHODS
+        client = self._client(base_url=base_url, aiohttp_session=aiohttp_session)
+        assert await client.is_value_change_supported() is True
+        await client.stop()
+
+        srv.listed_methods = tuple(m for m in _ALL_JSON_RPC_METHODS if m != "ValueChange.getValues")
+        client = self._client(base_url=base_url, aiohttp_session=aiohttp_session)
+        assert await client.is_value_change_supported() is False
+        await client.stop()
+
+    @pytest.mark.parametrize(
+        "failed_answer",
+        [
+            {"error": {"name": "JSONRPCError", "code": 500, "message": "boom"}, "result": None},
+            {"error": None, "result": []},
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_is_value_change_supported_methods_unknown(
+        self,
+        mock_json_rpc_server: tuple[MockJsonRpc, str],
+        aiohttp_session: ClientSession,
+        failed_answer: dict[str, Any],
+    ) -> None:
+        """A failed or empty listMethods raises ClientException; a later successful fetch is used."""
+        srv, base_url = mock_json_rpc_server
+        answers: list[dict[str, Any]] = [
+            failed_answer,
+            self._result([{"name": name} for name in _ALL_JSON_RPC_METHODS]),
+        ]
+
+        async def list_methods(params: dict[str, Any]) -> dict[str, Any]:
+            return answers.pop(0)
+
+        srv.handlers["system.listMethods"] = list_methods
+        client = self._client(base_url=base_url, aiohttp_session=aiohttp_session)
+        with pytest.raises(ClientException) as exc_info:
+            await client.is_value_change_supported()
+        assert not isinstance(exc_info.value, ValueChangeException)
+        assert not client._supported_methods
+        assert await client.is_value_change_supported() is True
+        assert answers == []
+        list_calls = [r for r in srv.requests if r["method"] == "system.listMethods"]
+        assert len(list_calls) == 2
+        await client.stop()
+
+    @pytest.mark.asyncio
+    async def test_poll_converts_result(
+        self, mock_json_rpc_server: tuple[MockJsonRpc, str], aiohttp_session: ClientSession
+    ) -> None:
+        """Poll converts bool, int, float and str values, keeps lost and ignores time."""
+        srv, base_url = mock_json_rpc_server
+        srv.listed_methods = _ALL_JSON_RPC_METHODS
+
+        async def poll(params: dict[str, Any]) -> dict[str, Any]:
+            return self._result(
+                {
+                    "changes": [
+                        {"id": "1", "value": True},
+                        {"id": 2, "value": 5},
+                        {"id": "3", "value": 21.5},
+                        {"id": "4", "value": "text"},
+                    ],
+                    "lost": 3,
+                    "time": 1733300000,
+                }
+            )
+
+        srv.handlers["ValueChange.poll"] = poll
+        client = self._client(base_url=base_url, aiohttp_session=aiohttp_session)
+        result = await client.poll_value_changes(client_id="c1", max_wait_ms=1000)
+        assert result == SysvarValueChanges(
+            changes=(
+                SysvarValueChange(vid="1", value=True),
+                SysvarValueChange(vid="2", value=5),
+                SysvarValueChange(vid="3", value=21.5),
+                SysvarValueChange(vid="4", value="text"),
+            ),
+            lost=3,
+        )
+        assert [type(change.value) for change in result.changes] == [bool, int, float, str]
+        assert srv.requests[-1]["params"]["client"] == "c1"
+
+        async def malformed(params: dict[str, Any]) -> dict[str, Any]:
+            return self._result({"lost": 0})
+
+        srv.handlers["ValueChange.poll"] = malformed
+        with pytest.raises(ClientException) as exc_info:
+            await client.poll_value_changes(client_id="c1", max_wait_ms=1000)
+        assert not isinstance(exc_info.value, ValueChangeException)
+        await client.stop()
+
+    @pytest.mark.asyncio
+    async def test_poll_does_not_take_http_session_semaphore(
+        self, mock_json_rpc_server: tuple[MockJsonRpc, str], aiohttp_session: ClientSession
+    ) -> None:
+        """A poll completes while every request semaphore slot is taken."""
+        srv, base_url = mock_json_rpc_server
+        srv.listed_methods = _ALL_JSON_RPC_METHODS
+
+        async def poll(params: dict[str, Any]) -> dict[str, Any]:
+            return self._result({"changes": [], "lost": 0})
+
+        srv.handlers["ValueChange.poll"] = poll
+        client = self._client(base_url=base_url, aiohttp_session=aiohttp_session)
+        # login and listMethods go through the semaphore; do them first
+        assert await client.is_value_change_supported() is True
+        for _ in range(MAX_CONCURRENT_HTTP_SESSIONS):
+            await client._http_session_semaphore.acquire()
+        try:
+            assert client._http_session_semaphore.locked()
+            result = await asyncio.wait_for(client.poll_value_changes(client_id="c1", max_wait_ms=1000), timeout=5)
+            assert result == SysvarValueChanges(changes=(), lost=0)
+        finally:
+            for _ in range(MAX_CONCURRENT_HTTP_SESSIONS):
+                client._http_session_semaphore.release()
+        await client.stop()
+
+    @pytest.mark.asyncio
+    async def test_poll_timeout_raises_no_connection(
+        self,
+        mock_json_rpc_server: tuple[MockJsonRpc, str],
+        aiohttp_session: ClientSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A poll past its HTTP timeout raises NoConnectionException and leaves the circuit breaker alone."""
+        srv, base_url = mock_json_rpc_server
+        srv.listed_methods = _ALL_JSON_RPC_METHODS
+        release = asyncio.Event()
+
+        async def poll(params: dict[str, Any]) -> dict[str, Any]:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(release.wait(), timeout=2)
+            return self._result({"changes": [], "lost": 0})
+
+        srv.handlers["ValueChange.poll"] = poll
+        monkeypatch.setattr(json_rpc_module, "VALUE_CHANGE_POLL_TIMEOUT_MARGIN", 0.1)
+        client = self._client(base_url=base_url, aiohttp_session=aiohttp_session)
+        assert await client.is_value_change_supported() is True
+        failures_before = client._circuit_breaker._failure_count
+        try:
+            with pytest.raises(NoConnectionException):
+                await client.poll_value_changes(client_id="c1", max_wait_ms=50)
+            assert client._circuit_breaker._failure_count == failures_before
+            assert client._circuit_breaker.is_available
+            assert not client._value_change_poll_lock.locked()
+        finally:
+            release.set()
+            await client.stop()
+
+    @pytest.mark.asyncio
+    async def test_second_poll_waits_for_lock(
+        self, mock_json_rpc_server: tuple[MockJsonRpc, str], aiohttp_session: ClientSession
+    ) -> None:
+        """A second concurrent poll waits until the first one has finished."""
+        srv, base_url = mock_json_rpc_server
+        srv.listed_methods = _ALL_JSON_RPC_METHODS
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        calls: list[str] = []
+
+        async def poll(params: dict[str, Any]) -> dict[str, Any]:
+            calls.append(params["client"])
+            entered.set()
+            await release.wait()
+            return self._result({"changes": [{"id": "1", "value": len(calls)}], "lost": 0})
+
+        srv.handlers["ValueChange.poll"] = poll
+        client = self._client(base_url=base_url, aiohttp_session=aiohttp_session)
+        try:
+            first = asyncio.create_task(client.poll_value_changes(client_id="first", max_wait_ms=5000))
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert client._value_change_poll_lock.locked()
+            second = asyncio.create_task(client.poll_value_changes(client_id="second", max_wait_ms=5000))
+            await asyncio.sleep(0.1)
+            assert not first.done()
+            assert not second.done()
+            assert calls == ["first"]
+            release.set()
+            first_result = await asyncio.wait_for(first, timeout=5)
+            second_result = await asyncio.wait_for(second, timeout=5)
+            assert calls == ["first", "second"]
+            assert first_result.changes[0].value == 1
+            assert second_result.changes[0].value == 2
+            assert not client._value_change_poll_lock.locked()
+        finally:
+            release.set()
+            await client.stop()
+
+    @pytest.mark.asyncio
+    async def test_subscribe_payload(
+        self, mock_json_rpc_server: tuple[MockJsonRpc, str], aiohttp_session: ClientSession
+    ) -> None:
+        """Subscribe sends maxWait/minWait as JSON ints with the session id and no ids, and returns the client id."""
+        srv, base_url = mock_json_rpc_server
+        srv.listed_methods = _ALL_JSON_RPC_METHODS
+
+        async def subscribe(params: dict[str, Any]) -> dict[str, Any]:
+            return self._result({"client": "vc-42"})
+
+        srv.handlers["ValueChange.subscribe"] = subscribe
+        client = self._client(base_url=base_url, aiohttp_session=aiohttp_session)
+        assert await client.subscribe_value_changes(max_wait_ms=30000, min_wait_ms=500) == "vc-42"
+        payload = next(r for r in srv.requests if r["method"] == "ValueChange.subscribe")
+        params = payload["params"]
+        assert params == {"_session_id_": "sess-1234", "maxWait": 30000, "minWait": 500}
+        assert type(params["maxWait"]) is int
+        assert type(params["minWait"]) is int
+        assert "ids" not in params
+        await client.stop()
+
+    @pytest.mark.asyncio
+    async def test_subscribe_unsupported_backend(
+        self, mock_json_rpc_server: tuple[MockJsonRpc, str], aiohttp_session: ClientSession
+    ) -> None:
+        """A backend without the ValueChange.* methods raises UnsupportedException."""
+        srv, base_url = mock_json_rpc_server
+        client = self._client(base_url=base_url, aiohttp_session=aiohttp_session)
+        with pytest.raises(UnsupportedException):
+            await client.subscribe_value_changes(max_wait_ms=30000, min_wait_ms=500)
+        assert not [r for r in srv.requests if str(r["method"]).startswith("ValueChange.")]
+        await client.stop()

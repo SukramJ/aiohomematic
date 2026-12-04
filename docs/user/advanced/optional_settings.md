@@ -53,6 +53,37 @@ To enable or disable experimental features:
 
 ## Available Settings
 
+### Experimental Features
+
+#### SYSVAR_VALUE_CHANGE
+
+Receives system variable values from the CCU as they change, through the CCU's JSON-RPC
+long-polling API (`ValueChange.subscribe`, `ValueChange.poll`, `ValueChange.getValues`,
+`ValueChange.unsubscribe`). Without the setting, a changed value only appears with the next
+periodic system variable scan (every 30 s by default).
+
+- **Backend:** needs a CCU whose `system.listMethods` lists all four `ValueChange.*` methods.
+  As of 2026-12-04 these are in OpenCCU nightly builds only (ReGaHss R1.00.0388.0279), not in
+  any OpenCCU release; other backends were not checked. If a method is missing, an INFO
+  message is logged once and system variables are read by the periodic scan only, exactly as
+  without the setting.
+- **Prerequisites:** the system variable scan must be enabled, and at least one interface
+  must use the XML-RPC callback (e.g. HmIP-RF or BidCos-RF); a setup with only CUxD or
+  CCU-Jack does not start it.
+- **Scope:** values of existing system variables only. Device data points and programs are
+  not affected. New, renamed and deleted system variables are still found by the periodic
+  scan, which keeps running (every 30 s by default); a value for an unknown system variable triggers an
+  extra scan (at most one every 10 s).
+- **Client limit:** a CCU serves at most 16 ValueChange clients in total (measured on ReGaHss R1.00.0388.0279), across all
+  sessions and applications. When none is free, a WARNING is logged and the next attempt
+  follows after 300 s; the periodic scan keeps the values current meanwhile.
+- **Errors:** a failed poll logs one WARNING per failure period and retries after 5 s,
+  doubling up to 300 s; after the first successful poll an INFO message is logged. After
+  every failure all values are read once more, so they are current again.
+- **After a CCU firmware update:** the list of supported methods is read once per start.
+  Reload the integration after updating the CCU so that newly added methods are found.
+- **Experimental API:** the CCU API is not part of a release yet and may still change.
+
 ### Developer/Debugging Settings
 
 The following settings are **not intended for regular users**. They exist solely for debugging purposes and should only be enabled when specifically requested by a developer to help diagnose an issue.

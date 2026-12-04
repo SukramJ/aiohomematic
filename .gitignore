@@ -31,3 +31,6 @@ venv
 
 # godevccu simulator binary (script/install_godevccu.sh)
 .godevccu/
+
+# Local CCU credentials
+.ccu.cred

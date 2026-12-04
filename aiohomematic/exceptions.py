@@ -36,6 +36,16 @@ class ClientException(BaseHomematicException):
         super().__init__("ClientException", *args)
 
 
+class ValueChangeException(ClientException):
+    """JSON-RPC error of a ValueChange.* method; keeps the error code of the backend."""
+
+    def __init__(self, *args: Any, code: int) -> None:
+        """Initialize the ValueChangeException."""
+        super().__init__(*args)
+        self.name = "ValueChangeException"
+        self.code = code
+
+
 class UnsupportedException(BaseHomematicException):
     """aiohomematic unsupported exception."""
 

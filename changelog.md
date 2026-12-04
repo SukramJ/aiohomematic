@@ -1,3 +1,14 @@
+# Version 2026.12.1 (2026-12-04)
+
+## What's Changed
+
+### Changed
+
+- Routine dependency and tooling bumps: `pydantic>=2.14.4`, `coverage` 7.18.0,
+  `prek` 0.6.0, `pylint` 4.1.5, `uv` 0.13.12, `pyyaml` 6.0.4, `pyspelling` 2.14,
+  `pymdown-extensions` 13.1.2, `mkdocs-material>=9.8.2` and `ruff` 0.17.6; the
+  test simulator godevccu moves to v0.14.0.
+
 # Version 2026.11.11 (2026-11-28)
 
 ## What's Changed

@@ -53,6 +53,7 @@ from aiohomematic.const import (
     ProgramData,
     ProxyInitState,
     SystemInformation,
+    SysvarValueChanges,
 )
 
 if TYPE_CHECKING:
@@ -604,6 +605,36 @@ class ClientProtocol(
 
     async def update_device_firmware(self, *, device_address: str) -> bool:
         """Update the firmware of a Homematic device."""
+
+
+@runtime_checkable
+class SysvarValueChangeClientProtocol(Protocol):
+    """
+    Protocol for the ValueChange.* long polling of system variable values.
+
+    Kept out of ClientProtocol on purpose: only the JSON-RPC client offers it.
+    Implemented by AioJsonRpcAioHttpClient.
+    """
+
+    @abstractmethod
+    async def get_subscribed_values(self, *, client_id: str) -> SysvarValueChanges:
+        """Return the current values of all system variables of a ValueChange client."""
+
+    @abstractmethod
+    async def is_value_change_supported(self) -> bool:
+        """Return True if the backend lists all ValueChange.* methods."""
+
+    @abstractmethod
+    async def poll_value_changes(self, *, client_id: str, max_wait_ms: int) -> SysvarValueChanges:
+        """Wait for value changes of a ValueChange client."""
+
+    @abstractmethod
+    async def subscribe_value_changes(self, *, max_wait_ms: int, min_wait_ms: int) -> str:
+        """Register a ValueChange client for the values of all system variables and return its id."""
+
+    @abstractmethod
+    async def unsubscribe_value_changes(self, *, client_id: str) -> bool:
+        """Unregister a ValueChange client."""
 
 
 # =============================================================================

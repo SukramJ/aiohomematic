@@ -33,6 +33,7 @@ from aiohomematic.const import (
     ScheduleTimerConfig,
     SystemEventType,
     SystemInformation,
+    SysvarValueChange,
     TimeoutConfig,
 )
 from aiohomematic.metrics._protocols import DeviceProviderForMetricsProtocol, HubDataPointManagerForMetricsProtocol
@@ -239,6 +240,11 @@ class CentralConfigProtocol(Protocol):
     @abstractmethod
     def sysvar_markers(self) -> tuple[DescriptionMarker | str, ...]:
         """Return the system variable markers for filtering."""
+
+    @property
+    @abstractmethod
+    def sysvar_value_change_enabled(self) -> bool:
+        """Return if system variable values are received through ValueChange long polling."""
 
     @property
     @abstractmethod
@@ -595,6 +601,24 @@ class DataCacheProviderProtocol(Protocol):
     @abstractmethod
     async def refresh_if_expired(self, *, interface: Interface) -> bool:
         """Reload the bulk snapshot for an interface if it has expired."""
+
+
+@runtime_checkable
+class SysvarValueChangeSinkProtocol(Protocol):
+    """
+    Protocol for applying pushed system variable values.
+
+    Implemented by HubCoordinator.
+    """
+
+    @property
+    @abstractmethod
+    def sysvar_scan_generation(self) -> int:
+        """Return the number of completed system variable scans."""
+
+    @abstractmethod
+    def apply_sysvar_value_changes(self, *, changes: tuple[SysvarValueChange, ...]) -> frozenset[str]:
+        """Write the values to their data points; return the ids without a data point."""
 
 
 @runtime_checkable

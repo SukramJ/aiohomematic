@@ -616,6 +616,10 @@ class TestDescriptionMarkerEnumContract:
 class TestOptionalSettingsEnumContract:
     """Contract: OptionalSettings enum values must remain stable."""
 
+    def test_optionalsettings_has_sysvar_value_change(self) -> None:
+        """Contract: OptionalSettings.SYSVAR_VALUE_CHANGE must exist."""
+        assert OptionalSettings.SYSVAR_VALUE_CHANGE.value == "SYSVAR_VALUE_CHANGE"
+
     def test_optionalsettings_is_strenum(self) -> None:
         """Contract: OptionalSettings is a StrEnum."""
         assert issubclass(OptionalSettings, StrEnum)

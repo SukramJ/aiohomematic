@@ -17,9 +17,9 @@ import sys
 from types import MappingProxyType
 from typing import Any, Final, NamedTuple, Required, TypeAlias, TypedDict
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field as PydanticField
 
-VERSION: Final = "2026.12.1"
+VERSION: Final = "2026.12.2"
 
 # Detect test speedup mode via environment
 _TEST_SPEEDUP: Final = (
@@ -187,7 +187,7 @@ class ScheduleTimerConfig(BaseModel):
     """
     Configuration for scheduler intervals and timeouts.
 
-    All values are in seconds.
+    All values are in seconds, except those whose name ends in ``_ms``.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -215,6 +215,16 @@ class ScheduleTimerConfig(BaseModel):
 
     sys_scan_interval: int = 30
     """Interval for system variable and program scans (default: 30s)."""
+
+    sysvar_value_change_max_wait_ms: int = PydanticField(default=30000, ge=1000, le=60000)
+    """
+    Time a ValueChange.poll waits for changes (default: 30000 ms, 1000..60000).
+
+    The CCU caps it at 60000 and lets a client expire after about twice this time without a poll.
+    """
+
+    sysvar_value_change_min_wait_ms: int = PydanticField(default=250, ge=0)
+    """Time a ValueChange.poll collects further changes after the first one (default: 250 ms)."""
 
     system_update_check_interval: int = 14400  # 4h
     """Interval for periodic system update checks (default: 4h)."""
@@ -307,6 +317,13 @@ PING_PONG_CACHE_MAX_SIZE: Final = 100  # Maximum entries in ping/pong cache per 
 LOCAL_HOST: Final = "127.0.0.1"
 MAX_CACHE_AGE: Final = 15
 MAX_CONCURRENT_HTTP_SESSIONS: Final = 3
+VALUE_CHANGE_POLL_TIMEOUT_MARGIN: Final = 10.0  # s on top of maxWait for the HTTP timeout
+VALUE_CHANGE_RETRY_INITIAL: Final = 5.0
+VALUE_CHANGE_RETRY_MAX: Final = 300.0
+VALUE_CHANGE_NO_FREE_CLIENT_RETRY: Final = 300.0
+VALUE_CHANGE_READY_CHECK_INTERVAL: Final = 1.0
+VALUE_CHANGE_STRUCTURE_SCAN_MIN_INTERVAL: Final = 10.0
+VALUE_CHANGE_UNSUBSCRIBE_TIMEOUT: Final = 5.0
 MAX_RPC_BACKGROUND_TASKS: Final = 10000
 MAX_WAIT_FOR_CALLBACK: Final = 60
 NO_CACHE_ENTRY: Final = "NO_CACHE_ENTRY"
@@ -1304,6 +1321,7 @@ class OptionalSettings(StrEnum):
 
     SR_DISABLE_RANDOMIZE_OUTPUT = "SR_DISABLE_RANDOMIZED_OUTPUT"
     SR_RECORD_SYSTEM_INIT = "SR_RECORD_SYSTEM_INIT"
+    SYSVAR_VALUE_CHANGE = "SYSVAR_VALUE_CHANGE"
 
 
 @unique
@@ -2134,6 +2152,22 @@ class SystemVariableData(HubData):
     min_value: float | int | None = None
     unit: str | None = None
     values: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class SysvarValueChange:
+    """A value of a system variable reported by ValueChange.poll or ValueChange.getValues."""
+
+    vid: str
+    value: bool | float | int | str
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class SysvarValueChanges:
+    """Answer of ValueChange.poll or ValueChange.getValues."""
+
+    changes: tuple[SysvarValueChange, ...]
+    lost: int
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)

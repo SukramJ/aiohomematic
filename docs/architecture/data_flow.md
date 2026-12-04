@@ -61,6 +61,7 @@ Purpose: Alternative/optional transport for CCU JSON API and ReGa interactions (
 ### Inbound events
 
 - JSON-RPC interface typically does not deliver push events. Event callbacks still arrive via the XML-RPC callback server. Therefore, even when JSON-RPC is used for reads/writes/metadata, XML-RPC event handling remains the main push channel.
+- Exception, opt-in (`OptionalSettings.SYSVAR_VALUE_CHANGE`): system variable values. `SysvarValueChangeListener` (`central/sysvar_value_change.py`) subscribes a ValueChange client, reads all values once (`ValueChange.getValues`) and then long-polls `ValueChange.poll` in its own task. Pushed values go through `HubCoordinator.apply_sysvar_value_changes` to the existing sysvar data points; a scan that started before a push does not overwrite the pushed value. The periodic sysvar scan keeps running and still creates and removes data points. All ValueChange requests bypass the request semaphore and the retries of `_do_post` and are not counted by the circuit breaker; an open breaker still rejects them; after any failure the client is discarded, and the next round subscribes anew and re-reads all values.
 
 ---
 

@@ -39,6 +39,7 @@ import asyncio
 from collections.abc import Callable, Collection, Mapping, Set as AbstractSet
 from datetime import datetime
 import logging
+from time import monotonic
 from typing import Final, NamedTuple
 
 from aiohomematic.central.events.types import ClientStateChangedEvent
@@ -53,6 +54,7 @@ from aiohomematic.const import (
     ServiceScope,
     SystemEventType,
     SystemVariableData,
+    SysvarValueChange,
 )
 from aiohomematic.decorators import inspector
 from aiohomematic.interfaces.central import (
@@ -151,6 +153,8 @@ class Hub(HubProtocol):
         "_sema_fetch_sysvars",
         "_sema_fetch_update",
         "_service_messages_dp",
+        "_sysvar_scan_generation",
+        "_sysvar_value_change_applied_at",
         "_task_scheduler",
         "_unsubscribers",
         "_update_dp",
@@ -203,6 +207,9 @@ class Hub(HubProtocol):
         self._metrics_dps: MetricsDpType | None = None
         self._connectivity_dps: dict[str, ConnectivityDpType] = {}
         self._unsubscribers: list[Callable[[], None]] = []
+        self._sysvar_scan_generation: int = 0
+        # monotonic time of the last pushed value per sysvar id, so a slower scan does not overwrite it
+        self._sysvar_value_change_applied_at: Final[dict[str, float]] = {}
 
     alarm_messages_dp: Final = DelegatedProperty[HmAlarmMessagesSensor | None](path="_alarm_messages_dp")
     connectivity_dps: Final = DelegatedProperty[Mapping[str, ConnectivityDpType]](path="_connectivity_dps")
@@ -210,7 +217,25 @@ class Hub(HubProtocol):
     install_mode_dps: Final = DelegatedProperty[Mapping[Interface, InstallModeDpType]](path="_install_mode_dps")
     metrics_dps: Final = DelegatedProperty[MetricsDpType | None](path="_metrics_dps")
     service_messages_dp: Final = DelegatedProperty[HmServiceMessagesSensor | None](path="_service_messages_dp")
+    sysvar_scan_generation: Final = DelegatedProperty[int](path="_sysvar_scan_generation")
     update_dp: Final = DelegatedProperty[HmUpdate | None](path="_update_dp")
+
+    def apply_sysvar_value_changes(self, *, changes: tuple[SysvarValueChange, ...]) -> frozenset[str]:
+        """Write pushed values to their data points; return the ids without a data point."""
+        unknown: set[str] = set()
+        write_at = datetime.now()
+        applied_at = monotonic()
+        for change in changes:
+            if (dp := self._hub_data_point_manager.get_sysvar_data_point(vid=change.vid)) is None:
+                unknown.add(change.vid)
+                continue
+            try:
+                dp.write_value(value=change.value, write_at=write_at)
+            except (TypeError, ValueError) as exc:
+                _LOGGER.debug("APPLY_SYSVAR_VALUE_CHANGES: %s not convertible: %s", change.vid, exc)
+                continue
+            self._sysvar_value_change_applied_at[change.vid] = applied_at
+        return frozenset(unknown)
 
     def create_connectivity_dps(self) -> Mapping[str, ConnectivityDpType]:
         """
@@ -895,6 +920,7 @@ class Hub(HubProtocol):
 
     async def _update_sysvar_data_points(self) -> None:
         """Retrieve all variable data and update hmvariable values."""
+        scan_started_at = monotonic()
         if not (client := self._primary_client_provider.primary_client):
             return
         if (
@@ -916,12 +942,16 @@ class Hub(HubProtocol):
 
         if missing_variable_ids := self._identify_missing_variable_ids(variables=variables):
             self._remove_sysvar_data_point(del_data_point_ids=missing_variable_ids)
+            for vid in missing_variable_ids:
+                self._sysvar_value_change_applied_at.pop(vid, None)
 
         new_sysvars: list[GenericSysvarDataPoint] = []
 
         for sysvar in variables:
             if dp := self._hub_data_point_manager.get_sysvar_data_point(vid=sysvar.vid):
-                dp.write_value(value=sysvar.value, write_at=datetime.now())
+                # a value pushed after this scan was requested is newer than the scan's value
+                if self._sysvar_value_change_applied_at.get(sysvar.vid, 0.0) <= scan_started_at:
+                    dp.write_value(value=sysvar.value, write_at=datetime.now())
             else:
                 new_sysvars.append(self._create_system_variable(data=sysvar))
 
@@ -930,6 +960,7 @@ class Hub(HubProtocol):
                 system_event=SystemEventType.HUB_REFRESHED,
                 new_data_points=_get_new_hub_data_points(data_points=new_sysvars),
             )
+        self._sysvar_scan_generation += 1
 
 
 def _is_excluded(*, variable: str, excludes: list[str]) -> bool:

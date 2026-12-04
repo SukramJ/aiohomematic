@@ -1,3 +1,15 @@
+# Version 2026.12.2 (2026-12-04)
+
+## What's Changed
+
+### Added
+
+- **Experimental: system variable values arrive when they change instead of with the next 30 s scan.** The new opt-in
+  `OptionalSettings.SYSVAR_VALUE_CHANGE` long-polls the CCU's JSON-RPC `ValueChange.*` API and writes pushed
+  values to the existing system variable data points; the periodic scan keeps running. A backend without the
+  four methods (as of 2026-12-04 no OpenCCU release has them, only nightly builds; other backends not checked) falls back to the scan
+  alone. See `docs/user/advanced/optional_settings.md`. When aiohomematic creates its own HTTP session, its connection limit grows by one (3 → 4), reserved for the waiting poll; the test simulator godevccu moves to v0.15.0.
+
 # Version 2026.12.1 (2026-12-04)
 
 ## What's Changed

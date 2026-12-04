@@ -167,6 +167,7 @@ class CentralConfig(BaseModel):
     _session_recorder_randomize_output: bool = PrivateAttr(default=True)
     _session_recorder_start_for_seconds: int = PrivateAttr(default=0)
     _session_recorder_start: bool = PrivateAttr(default=False)
+    _sysvar_value_change_enabled: bool = PrivateAttr(default=False)
 
     @model_validator(mode="before")
     @classmethod
@@ -416,6 +417,11 @@ class CentralConfig(BaseModel):
         return self._session_recorder_start_for_seconds
 
     @property
+    def sysvar_value_change_enabled(self) -> bool:
+        """Return if system variable values are received through ValueChange long polling."""
+        return self._sysvar_value_change_enabled
+
+    @property
     def use_caches(self) -> bool:
         """Return if store should be used."""
         return self.start_direct is False
@@ -472,6 +478,9 @@ class CentralConfig(BaseModel):
             else 0
         )
         self._session_recorder_start = self._session_recorder_start_for_seconds > 0
+        self._sysvar_value_change_enabled = (
+            OptionalSettings.SYSVAR_VALUE_CHANGE in self.optional_settings and self.enable_sysvar_scan
+        )
 
 
 def _check_config_sync(

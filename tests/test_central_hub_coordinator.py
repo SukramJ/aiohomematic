@@ -2,13 +2,22 @@
 # Copyright (c) 2021-2026
 """Tests for aiohomematic.central.hub_coordinator."""
 
+from collections.abc import Callable
+import itertools
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from aiohomematic.central.coordinators import HubCoordinator
-from aiohomematic.const import DataPointCategory, Interface
+from aiohomematic.const import (
+    Backend,
+    DataPointCategory,
+    HubValueType,
+    Interface,
+    SystemVariableData,
+    SysvarValueChange,
+)
 
 
 class _FakeProgramDataPoint:
@@ -990,3 +999,165 @@ class TestHubCoordinatorIntegration:
         # Remove sysvar
         coordinator.remove_sysvar_data_point(vid="123")
         assert coordinator.get_sysvar_data_point(vid="123") is None
+
+
+_ALARM = SystemVariableData(vid="1", legacy_name="Alarm", value=False, data_type=HubValueType.LOGIC)
+_TEMP = SystemVariableData(
+    vid="2", legacy_name="Temp", value=1.0, data_type=HubValueType.FLOAT, min_value=0, max_value=100
+)
+
+
+class _ScanClient:
+    """Fake primary client whose sysvar scan answer is configurable."""
+
+    def __init__(self, *, variables: tuple[SystemVariableData, ...] | None) -> None:
+        """Initialize the scan client."""
+        self.variables = variables
+        self.during_scan: Callable[[], None] | None = None
+
+    async def get_all_system_variables(self, *, markers: Any) -> tuple[SystemVariableData, ...] | None:
+        """Return the configured variables; run the in-flight hook first."""
+        if self.during_scan is not None:
+            self.during_scan()
+        return self.variables
+
+
+def _create_value_change_coordinator(
+    *, variables: tuple[SystemVariableData, ...] | None = (_ALARM, _TEMP)
+) -> tuple[_FakeCentral, HubCoordinator, _ScanClient]:
+    """Create a coordinator whose hub builds real sysvar data points."""
+    central = _FakeCentral()
+    central.model = Backend.CCU  # type: ignore[attr-defined]
+    central.publish_system_event = MagicMock()  # type: ignore[attr-defined]
+    central.identify_channel = lambda *, text: None  # type: ignore[attr-defined]
+    client = _ScanClient(variables=variables)
+    central._primary_client = client  # type: ignore[assignment]
+    coordinator = HubCoordinator(
+        central_info=central,
+        channel_lookup=central,
+        client_provider=central,
+        config_provider=central,
+        event_bus_provider=central,
+        event_publisher=central,
+        health_tracker=central.health_tracker,
+        metrics_provider=central,
+        parameter_visibility_provider=central.cache_coordinator.parameter_visibility,
+        paramset_description_provider=central.cache_coordinator.paramset_descriptions,
+        primary_client_provider=central,
+        task_scheduler=central.looper,
+    )  # type: ignore[arg-type]
+    return central, coordinator, client
+
+
+class TestHubSysvarValueChanges:
+    """Test pushed sysvar values and their interplay with the sysvar scan."""
+
+    @pytest.mark.asyncio
+    async def test_apply_skips_non_convertible_value(self) -> None:
+        """A value the data point cannot convert is skipped; the rest of the batch applies."""
+        _, coordinator, _ = _create_value_change_coordinator()
+        await coordinator._hub._update_sysvar_data_points()
+
+        unknown = coordinator.apply_sysvar_value_changes(
+            changes=(
+                SysvarValueChange(vid="1", value={"not": "a bool"}),  # type: ignore[arg-type]
+                SysvarValueChange(vid="2", value=7.5),
+            )
+        )
+
+        assert unknown == frozenset()
+        assert coordinator.get_sysvar_data_point(vid="1").value is False  # type: ignore[union-attr]
+        assert coordinator.get_sysvar_data_point(vid="2").value == 7.5  # type: ignore[union-attr]
+        # the skipped value is not recorded as pushed, so the next scan still writes it
+        assert "1" not in coordinator._hub._sysvar_value_change_applied_at
+
+    @pytest.mark.asyncio
+    async def test_apply_writes_value_and_returns_unknown_vids(self) -> None:
+        """Known vids get the pushed value; unknown vids are returned."""
+        _, coordinator, _ = _create_value_change_coordinator()
+        await coordinator._hub._update_sysvar_data_points()
+
+        unknown = coordinator.apply_sysvar_value_changes(
+            changes=(
+                SysvarValueChange(vid="1", value=True),
+                SysvarValueChange(vid="unknown-a", value=1),
+                SysvarValueChange(vid="2", value=42.0),
+                SysvarValueChange(vid="unknown-b", value="x"),
+            )
+        )
+
+        assert unknown == frozenset({"unknown-a", "unknown-b"})
+        assert coordinator.get_sysvar_data_point(vid="1").value is True  # type: ignore[union-attr]
+        assert coordinator.get_sysvar_data_point(vid="2").value == 42.0  # type: ignore[union-attr]
+
+    def test_coordinator_delegates_to_hub(self) -> None:
+        """sysvar_scan_generation and apply_sysvar_value_changes delegate to the hub."""
+        _, coordinator, _ = _create_value_change_coordinator()
+        coordinator._hub._sysvar_scan_generation = 5
+        assert coordinator.sysvar_scan_generation == 5
+
+        changes = (SysvarValueChange(vid="9", value=1),)
+        hub = MagicMock()
+        hub.apply_sysvar_value_changes.return_value = frozenset({"9"})
+        hub.sysvar_scan_generation = 7
+        coordinator._hub = hub  # type: ignore[misc]
+        assert coordinator.apply_sysvar_value_changes(changes=changes) == frozenset({"9"})
+        hub.apply_sysvar_value_changes.assert_called_once_with(changes=changes)
+        assert coordinator.sysvar_scan_generation == 7
+
+    @pytest.mark.asyncio
+    async def test_missing_sysvar_drops_push_marker(self) -> None:
+        """A sysvar missing from a scan loses its push marker together with its data point."""
+        _, coordinator, client = _create_value_change_coordinator()
+        await coordinator._hub._update_sysvar_data_points()
+        coordinator.apply_sysvar_value_changes(changes=(SysvarValueChange(vid="2", value=3.0),))
+        assert "2" in coordinator._hub._sysvar_value_change_applied_at
+
+        client.variables = (_ALARM,)
+        await coordinator._hub._update_sysvar_data_points()
+
+        assert coordinator.get_sysvar_data_point(vid="2") is None
+        assert "2" not in coordinator._hub._sysvar_value_change_applied_at
+
+    @pytest.mark.asyncio
+    async def test_scan_generation_counts_completed_scans(self) -> None:
+        """The generation rises by one per completed scan, not on a failed scan or without a client."""
+        central, coordinator, client = _create_value_change_coordinator()
+        assert coordinator.sysvar_scan_generation == 0
+
+        await coordinator._hub._update_sysvar_data_points()
+        assert coordinator.sysvar_scan_generation == 1
+        await coordinator._hub._update_sysvar_data_points()
+        assert coordinator.sysvar_scan_generation == 2
+
+        client.variables = None
+        await coordinator._hub._update_sysvar_data_points()
+        assert coordinator.sysvar_scan_generation == 2
+
+        central._primary_client = None
+        await coordinator._hub._update_sysvar_data_points()
+        assert coordinator.sysvar_scan_generation == 2
+
+    @pytest.mark.asyncio
+    async def test_scan_started_before_push_keeps_pushed_value(self) -> None:
+        """A scan requested before a push does not overwrite it; a scan requested after does."""
+        _, coordinator, client = _create_value_change_coordinator()
+        # strictly increasing clock, so ordering does not depend on the platform's monotonic resolution
+        clock = itertools.count(start=1.0)
+        with patch("aiohomematic.model.hub.hub.monotonic", side_effect=lambda: next(clock)):
+            await coordinator._hub._update_sysvar_data_points()
+            temp = coordinator.get_sysvar_data_point(vid="2")
+            assert temp is not None
+            assert temp.value == 1.0
+
+            # the push lands while the scan's request is in flight; the scan answers the old value
+            client.during_scan = lambda: coordinator.apply_sysvar_value_changes(
+                changes=(SysvarValueChange(vid="2", value=55.0),)
+            )
+            await coordinator._hub._update_sysvar_data_points()
+            assert temp.value == 55.0
+
+            # a scan requested after the push wins
+            client.during_scan = None
+            await coordinator._hub._update_sysvar_data_points()
+            assert temp.value == 1.0

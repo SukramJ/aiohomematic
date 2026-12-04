@@ -33,6 +33,7 @@ from aiohomematic.central.query_facade import DeviceQueryFacade
 from aiohomematic.central.registry import CENTRAL_REGISTRY
 from aiohomematic.central.scheduler import BackgroundScheduler
 from aiohomematic.central.state_machine import CentralStateMachine
+from aiohomematic.central.sysvar_value_change import SysvarValueChangeListener
 from aiohomematic.client import AioJsonRpcAioHttpClient
 from aiohomematic.const import (
     CATEGORIES,
@@ -261,6 +262,15 @@ class CentralUnit(
             event_coordinator=self._event_coordinator,
             hub_data_fetcher=self._hub_coordinator,
             event_bus_provider=self,
+        )
+        self._sysvar_value_change_listener: Final = SysvarValueChangeListener(
+            central_info=self,
+            config_provider=self,
+            primary_client_provider=self._client_coordinator,
+            value_change_client=self._json_rpc_client,
+            sysvar_sink=self._hub_coordinator,
+            hub_data_fetcher=self._hub_coordinator,
+            hub_data_point_manager=self._hub_coordinator,
         )
         self._connection_recovery_coordinator: Final = ConnectionRecoveryCoordinator(
             central_info=self,
@@ -976,9 +986,16 @@ class CentralUnit(
             target=self._scheduler.start(),
             name=f"start_scheduler_{self.name}",
         )
+        if self._config.sysvar_value_change_enabled:
+            self._looper.create_task(
+                target=self._sysvar_value_change_listener.start(),
+                name=f"start_sysvar_value_change_{self.name}",
+            )
 
     async def _stop_scheduler(self) -> None:
         """Stop the background scheduler."""
+        # before the clients stop and the JSON-RPC session is logged out: unsubscribe needs the session
+        await self._sysvar_value_change_listener.stop()
         await self._scheduler.stop()
         _LOGGER.debug(
             "STOP_SCHEDULER: Stopped scheduler for %s",

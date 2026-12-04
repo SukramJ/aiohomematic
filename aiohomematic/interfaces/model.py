@@ -54,6 +54,7 @@ from aiohomematic.const import (
     ScheduleField,
     ScheduleProfile,
     ScheduleType,
+    SysvarValueChange,
     WeekdayStr,
 )
 from aiohomematic.decorators import inspector
@@ -2054,8 +2055,17 @@ class HubProtocol(Protocol):
 
     @property
     @abstractmethod
+    def sysvar_scan_generation(self) -> int:
+        """Return the number of completed system variable scans."""
+
+    @property
+    @abstractmethod
     def update_dp(self) -> GenericHubDataPointProtocol | None:
         """Return the system update data point."""
+
+    @abstractmethod
+    def apply_sysvar_value_changes(self, *, changes: tuple[SysvarValueChange, ...]) -> frozenset[str]:
+        """Write pushed values to their data points; return the ids without a data point."""
 
     @abstractmethod
     async def fetch_alarm_messages_data(self, *, scheduled: bool) -> None:

@@ -59,6 +59,39 @@ Um experimentelle Funktionen zu aktivieren oder zu deaktivieren:
 
 ## Verfügbare Einstellungen
 
+### Experimentelle Funktionen
+
+#### SYSVAR_VALUE_CHANGE
+
+Empfängt Werte von Systemvariablen von der CCU, sobald sie sich ändern, über die
+JSON-RPC-Long-Polling-API der CCU (`ValueChange.subscribe`, `ValueChange.poll`,
+`ValueChange.getValues`, `ValueChange.unsubscribe`). Ohne die Einstellung erscheint ein
+geänderter Wert erst mit dem nächsten periodischen Systemvariablen-Scan (standardmäßig alle 30 s).
+
+- **Backend:** benötigt eine CCU, deren `system.listMethods` alle vier `ValueChange.*`-Methoden
+  aufführt. Stand 2026-12-04 sind sie nur in OpenCCU-Nightly-Builds enthalten
+  (ReGaHss R1.00.0388.0279), in keinem OpenCCU-Release; andere Backends wurden nicht geprüft.
+  Fehlt eine Methode, wird einmal eine INFO-Meldung geloggt und Systemvariablen werden nur
+  durch den periodischen Scan gelesen, genau wie ohne die Einstellung.
+- **Voraussetzungen:** der Systemvariablen-Scan muss aktiviert sein, und mindestens eine
+  Schnittstelle muss den XML-RPC-Callback nutzen (z. B. HmIP-RF oder BidCos-RF); eine
+  Installation nur mit CUxD oder CCU-Jack startet die Funktion nicht.
+- **Umfang:** nur Werte bestehender Systemvariablen. Gerätedatenpunkte und Programme sind
+  nicht betroffen. Neue, umbenannte und gelöschte Systemvariablen findet weiterhin der
+  periodische Scan, der weiterläuft (standardmäßig alle 30 s); ein Wert einer unbekannten Systemvariable
+  löst einen zusätzlichen Scan aus (höchstens einen alle 10 s).
+- **Client-Limit:** eine CCU bedient insgesamt höchstens 16 ValueChange-Clients (gemessen mit ReGaHss R1.00.0388.0279), über alle
+  Sitzungen und Anwendungen hinweg. Ist keiner frei, wird eine WARNING geloggt und der
+  nächste Versuch folgt nach 300 s; solange hält der periodische Scan die Werte aktuell.
+- **Fehler:** eine fehlgeschlagene Abfrage loggt eine WARNING pro Störungsphase und wird
+  nach 5 s wiederholt, mit Verdopplung bis 300 s; nach der ersten erfolgreichen Abfrage folgt eine INFO-Meldung. Nach jedem Fehler werden alle Werte einmal neu gelesen, sodass
+  sie wieder aktuell sind.
+- **Nach einem CCU-Firmware-Update:** die Liste der unterstützten Methoden wird einmal pro
+  Start gelesen. Nach dem Update der CCU die Integration neu laden, damit neu hinzugekommene
+  Methoden erkannt werden.
+- **Experimentelle API:** die CCU-API ist noch in keinem Release enthalten und kann sich
+  noch ändern.
+
 ### Entwickler-/Debugging-Einstellungen
 
 Die folgenden Einstellungen sind **nicht für normale Benutzer gedacht**. Sie dienen ausschließlich zu Debugging-Zwecken und sollten nur aktiviert werden, wenn ein Entwickler dies zur Diagnose eines Problems ausdrücklich anfordert.

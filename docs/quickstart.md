@@ -72,7 +72,7 @@ asyncio.run(main())
 
 1. Replace with your CCU's IP address or hostname
 2. Case-sensitive! Use exactly as shown in CCU
-3. See [Security](user/advanced/security.md) for password requirements
+3. See [Security](https://sukramj.dev/homematicip_local/advanced/security/) for password requirements
 
 **Output:**
 
@@ -229,4 +229,4 @@ if __name__ == "__main__":
 - [Getting Started](getting_started.md) - Detailed setup guide
 - [Common Operations](reference/common_operations.md) - More code examples
 - [Consumer API](developer/consumer_api.md) - Full API documentation
-- [FAQ](faq.md) - Common questions answered
+- [FAQ](https://sukramj.dev/homematicip_local/faq/) - Common questions answered

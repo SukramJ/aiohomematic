@@ -42,24 +42,10 @@ GLOSSARY_FILE = DOCS_DIR / "glossary_terms.yml"
 PHASE_1_FILES = [
     "index.md",
     "quickstart.md",
-    "user/homeassistant_integration.md",
-    "user/features/week_profile.md",
-    "user/features/config_panel.md",
-    "user/features/homeassistant_actions.md",
-    "user/troubleshooting/homeassistant_troubleshooting.md",
-    "user/troubleshooting/troubleshooting_flowchart.md",
-    "faq.md",
-    "user/device_support.md",
 ]
 
 # Phase 2 files
 PHASE_2_FILES = [
-    "user/advanced/cuxd_ccu_jack.md",
-    "user/advanced/optional_settings.md",
-    "user/advanced/unignore.md",
-    "user/advanced/security.md",
-    "user/features/backup.md",
-    "user/features/optimistic_updates.md",
     "troubleshooting/index.md",
     "troubleshooting/paramset_inconsistency.md",
 ]

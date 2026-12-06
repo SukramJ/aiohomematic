@@ -76,18 +76,18 @@ asyncio.run(main())
 
 ### Für Benutzer (Home Assistant)
 
-- [Benutzerhandbuch](user/homeassistant_integration.md) - Vollständige Integrationsanleitung
+- [Benutzerhandbuch](https://sukramj.dev/homematicip_local/de/homeassistant_integration/) - Vollständige Integrationsanleitung
 - **Funktionen**:
-  - [Action-Referenz](user/features/homeassistant_actions.md) - Verfügbare Home Assistant Actions
-  - [CCU-Sicherung](user/features/backup.md) - Sicherungsagent und manuelle Sicherung
-  - [Berechnete Klima-Sensoren](user/features/calculated_climate_sensors.md) - Abgeleitete Klimamesswerte
-  - [Klimaplan-Karte](user/features/climate_schedule_card.md) - Klimaplan-UI-Karte
-  - [Gerätekonfigurations-Panel](user/features/config_panel.md) - Gerätekonfiguration in HA
-  - [Optimistische Aktualisierungen](user/features/optimistic_updates.md) - Sofortiges UI-Feedback und Rollback
-  - [Zeitplan-Karte](user/features/schedule_card.md) - Zeitplan-Verwaltungs-UI-Karte
-  - [Wochenprofil](user/features/week_profile.md) - Wochenplan-Verwaltung
+  - [Action-Referenz](https://sukramj.dev/homematicip_local/de/features/homeassistant_actions/) - Verfügbare Home Assistant Actions
+  - [CCU-Sicherung](https://sukramj.dev/homematicip_local/de/features/backup/) - Sicherungsagent und manuelle Sicherung
+  - [Berechnete Klima-Sensoren](https://sukramj.dev/homematicip_local/de/features/calculated_climate_sensors/) - Abgeleitete Klimamesswerte
+  - [Klimaplan-Karte](https://sukramj.dev/homematicip_local/de/features/climate_schedule_card/) - Klimaplan-UI-Karte
+  - [Gerätekonfigurations-Panel](https://sukramj.dev/homematicip_local/de/features/config_panel/) - Gerätekonfiguration in HA
+  - [Optimistische Aktualisierungen](https://sukramj.dev/homematicip_local/de/features/optimistic_updates/) - Sofortiges UI-Feedback und Rollback
+  - [Zeitplan-Karte](https://sukramj.dev/homematicip_local/de/features/schedule_card/) - Zeitplan-Verwaltungs-UI-Karte
+  - [Wochenprofil](https://sukramj.dev/homematicip_local/de/features/week_profile/) - Wochenplan-Verwaltung
 - [Fehlerbehebung](troubleshooting/index.md) - Häufige Probleme und Lösungen
-- [Häufige Fragen](faq.md) - Häufig gestellte Fragen
+- [Häufige Fragen](https://sukramj.dev/homematicip_local/de/faq/) - Häufig gestellte Fragen
 - [Glossar](reference/glossary.md) - Begriffsübersicht
 
 ### Für Entwickler (Bibliotheksnutzung)
@@ -133,7 +133,7 @@ Diese Dokumentation umfasst **zwei verwandte, aber separate Projekte**:
 
 ### Welche Dokumentation wird benötigt?
 
-- **Home Assistant-Benutzer?** → Mit dem [Benutzerhandbuch](user/homeassistant_integration.md) beginnen
+- **Home Assistant-Benutzer?** → Mit dem [Benutzerhandbuch](https://sukramj.dev/homematicip_local/de/homeassistant_integration/) beginnen
 - **Eine Python-Anwendung erstellen?** → Siehe [Schnellstart](quickstart.md) und [Consumer API](developer/consumer_api.md)
 - **Code beitragen?** → Den [Leitfaden für Mitwirkende](contributor/contributing.md) lesen
 

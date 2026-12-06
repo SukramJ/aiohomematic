@@ -152,7 +152,7 @@ Before diving into specific issues, verify these basics:
 1. Entity might be disabled by default → Enable in entity settings
 2. Check device battery if wireless
 3. Verify device is in range of CCU
-4. Check RSSI values (see [RSSI Fix](../user/troubleshooting/rssi_fix.md))
+4. Check RSSI values (see [RSSI Fix](https://sukramj.dev/homematicip_local/troubleshooting/rssi_fix/))
 
 ### Values Not Updating
 
@@ -278,10 +278,10 @@ logger:
 
 ## Further Resources
 
-- [Detailed Troubleshooting Guide](../user/troubleshooting/homeassistant_troubleshooting.md)
-- [Troubleshooting Flowchart](../user/troubleshooting/troubleshooting_flowchart.md)
-- [RSSI Fix Guide](../user/troubleshooting/rssi_fix.md)
-- [CUxD and CCU-Jack](../user/advanced/cuxd_ccu_jack.md)
+- [Detailed Troubleshooting Guide](https://sukramj.dev/homematicip_local/troubleshooting/homeassistant_troubleshooting/)
+- [Troubleshooting Flowchart](https://sukramj.dev/homematicip_local/troubleshooting/troubleshooting_flowchart/)
+- [RSSI Fix Guide](https://sukramj.dev/homematicip_local/troubleshooting/rssi_fix/)
+- [CUxD and CCU-Jack](https://sukramj.dev/homematicip_local/advanced/cuxd_ccu_jack/)
 
 ## Still Need Help?
 

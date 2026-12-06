@@ -158,7 +158,7 @@ Vor der Untersuchung spezifischer Probleme diese Grundlagen überprüfen:
 1. Entity ist möglicherweise standardmäßig deaktiviert → In den Entity-Einstellungen aktivieren
 2. Gerätebatterie bei Funkgeräten prüfen
 3. Sicherstellen, dass das Gerät in Reichweite der CCU ist
-4. RSSI-Werte prüfen (siehe [RSSI-Fix](../user/troubleshooting/rssi_fix.md))
+4. RSSI-Werte prüfen (siehe [RSSI-Fix](https://sukramj.dev/homematicip_local/de/troubleshooting/rssi_fix/))
 
 ### Werte aktualisieren sich nicht
 
@@ -284,10 +284,10 @@ logger:
 
 ## Weitere Ressourcen
 
-- [Detaillierter Fehlerbehebungsleitfaden](../user/troubleshooting/homeassistant_troubleshooting.md)
-- [Fehlerbehebungs-Flussdiagramm](../user/troubleshooting/troubleshooting_flowchart.md)
-- [RSSI-Fix-Anleitung](../user/troubleshooting/rssi_fix.md)
-- [CUxD und CCU-Jack](../user/advanced/cuxd_ccu_jack.md)
+- [Detaillierter Fehlerbehebungsleitfaden](https://sukramj.dev/homematicip_local/de/troubleshooting/homeassistant_troubleshooting/)
+- [Fehlerbehebungs-Flussdiagramm](https://sukramj.dev/homematicip_local/de/troubleshooting/troubleshooting_flowchart/)
+- [RSSI-Fix-Anleitung](https://sukramj.dev/homematicip_local/de/troubleshooting/rssi_fix/)
+- [CUxD und CCU-Jack](https://sukramj.dev/homematicip_local/de/advanced/cuxd_ccu_jack/)
 
 ## Weitere Hilfe benötigt?
 

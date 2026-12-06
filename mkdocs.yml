@@ -50,24 +50,7 @@ theme:
 nav:
   - Home: index.md
   - Quick Start: quickstart.md
-  - User Guide:
-      - Overview: user/homeassistant_integration.md
-      - Device Support: user/device_support.md
-      - Features:
-          - Actions Reference: user/features/homeassistant_actions.md
-          - Events Reference: user/features/homeassistant_events.md
-          - Week Profiles: user/features/week_profile.md
-          - Device Configuration Panel: user/features/config_panel.md
-          - Climate Schedule Card: user/features/climate_schedule_card.md
-          - Schedule Card: user/features/schedule_card.md
-          - CCU Backup: user/features/backup.md
-          - Calculated Climate Sensors: user/features/calculated_climate_sensors.md
-      - Advanced:
-          - Naming Conventions: user/advanced/homeassistant_naming.md
-          - CUxD and CCU-Jack: user/advanced/cuxd_ccu_jack.md
-          - Optional Settings: user/advanced/optional_settings.md
-          - Unignore Parameters: user/advanced/unignore.md
-          - Security: user/advanced/security.md
+  - Home Assistant Integration: https://sukramj.dev/homematicip_local/
   - Developer Guide:
       - Getting Started: getting_started.md
       - Consumer API: developer/consumer_api.md
@@ -107,9 +90,6 @@ nav:
           - Event-Driven Metrics: architecture/event_driven_metrics.md
   - Troubleshooting:
       - Overview: troubleshooting/index.md
-      - Troubleshooting Guide: user/troubleshooting/homeassistant_troubleshooting.md
-      - Troubleshooting Flowchart: user/troubleshooting/troubleshooting_flowchart.md
-      - RSSI Fix: user/troubleshooting/rssi_fix.md
   - Reference:
       - Common Operations: reference/common_operations.md
       - API Reference:
@@ -120,7 +100,6 @@ nav:
           - Exceptions: reference/api/exceptions.md
           - Constants: reference/api/const.md
       - Glossary: reference/glossary.md
-  - FAQ: faq.md
   - Changelog: changelog.md
   - Migrations: migrations/index.md
   - ADRs:
@@ -221,6 +200,51 @@ plugins:
         - locale: de
           name: Deutsch
           build: true
+  - redirects:
+      # User guide moved to the integration's own site (homematicip_local)
+      redirect_maps:
+        de/faq.md: https://sukramj.dev/homematicip_local/de/faq/
+        faq.md: https://sukramj.dev/homematicip_local/faq/
+        de/user/advanced/cuxd_ccu_jack.md: https://sukramj.dev/homematicip_local/de/advanced/cuxd_ccu_jack/
+        user/advanced/cuxd_ccu_jack.md: https://sukramj.dev/homematicip_local/advanced/cuxd_ccu_jack/
+        de/user/advanced/homeassistant_naming.md: https://sukramj.dev/homematicip_local/de/advanced/homeassistant_naming/
+        user/advanced/homeassistant_naming.md: https://sukramj.dev/homematicip_local/advanced/homeassistant_naming/
+        de/user/advanced/optional_settings.md: https://sukramj.dev/homematicip_local/de/advanced/optional_settings/
+        user/advanced/optional_settings.md: https://sukramj.dev/homematicip_local/advanced/optional_settings/
+        de/user/advanced/security.md: https://sukramj.dev/homematicip_local/de/advanced/security/
+        user/advanced/security.md: https://sukramj.dev/homematicip_local/advanced/security/
+        de/user/advanced/unignore.md: https://sukramj.dev/homematicip_local/de/advanced/unignore/
+        user/advanced/unignore.md: https://sukramj.dev/homematicip_local/advanced/unignore/
+        de/user/device_support.md: https://sukramj.dev/homematicip_local/de/device_support/
+        user/device_support.md: https://sukramj.dev/homematicip_local/device_support/
+        de/user/features/backup.md: https://sukramj.dev/homematicip_local/de/features/backup/
+        user/features/backup.md: https://sukramj.dev/homematicip_local/features/backup/
+        de/user/features/calculated_climate_sensors.md: https://sukramj.dev/homematicip_local/de/features/calculated_climate_sensors/
+        user/features/calculated_climate_sensors.md: https://sukramj.dev/homematicip_local/features/calculated_climate_sensors/
+        de/user/features/climate_schedule_card.md: https://sukramj.dev/homematicip_local/de/features/climate_schedule_card/
+        user/features/climate_schedule_card.md: https://sukramj.dev/homematicip_local/features/climate_schedule_card/
+        de/user/features/config_panel.md: https://sukramj.dev/homematicip_local/de/features/config_panel/
+        user/features/config_panel.md: https://sukramj.dev/homematicip_local/features/config_panel/
+        de/user/features/homeassistant_actions.md: https://sukramj.dev/homematicip_local/de/features/homeassistant_actions/
+        user/features/homeassistant_actions.md: https://sukramj.dev/homematicip_local/features/homeassistant_actions/
+        de/user/features/homeassistant_events.md: https://sukramj.dev/homematicip_local/de/features/homeassistant_events/
+        user/features/homeassistant_events.md: https://sukramj.dev/homematicip_local/features/homeassistant_events/
+        de/user/features/optimistic_updates.md: https://sukramj.dev/homematicip_local/de/features/optimistic_updates/
+        user/features/optimistic_updates.md: https://sukramj.dev/homematicip_local/features/optimistic_updates/
+        de/user/features/schedule_card.md: https://sukramj.dev/homematicip_local/de/features/schedule_card/
+        user/features/schedule_card.md: https://sukramj.dev/homematicip_local/features/schedule_card/
+        de/user/features/status_cards.md: https://sukramj.dev/homematicip_local/de/features/status_cards/
+        user/features/status_cards.md: https://sukramj.dev/homematicip_local/features/status_cards/
+        de/user/features/week_profile.md: https://sukramj.dev/homematicip_local/de/features/week_profile/
+        user/features/week_profile.md: https://sukramj.dev/homematicip_local/features/week_profile/
+        de/user/homeassistant_integration.md: https://sukramj.dev/homematicip_local/de/homeassistant_integration/
+        user/homeassistant_integration.md: https://sukramj.dev/homematicip_local/homeassistant_integration/
+        de/user/troubleshooting/homeassistant_troubleshooting.md: https://sukramj.dev/homematicip_local/de/troubleshooting/homeassistant_troubleshooting/
+        user/troubleshooting/homeassistant_troubleshooting.md: https://sukramj.dev/homematicip_local/troubleshooting/homeassistant_troubleshooting/
+        de/user/troubleshooting/rssi_fix.md: https://sukramj.dev/homematicip_local/de/troubleshooting/rssi_fix/
+        user/troubleshooting/rssi_fix.md: https://sukramj.dev/homematicip_local/troubleshooting/rssi_fix/
+        de/user/troubleshooting/troubleshooting_flowchart.md: https://sukramj.dev/homematicip_local/de/troubleshooting/troubleshooting_flowchart/
+        user/troubleshooting/troubleshooting_flowchart.md: https://sukramj.dev/homematicip_local/troubleshooting/troubleshooting_flowchart/
   - minify:
       minify_html: true
   - mkdocstrings:

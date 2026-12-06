@@ -70,18 +70,18 @@ asyncio.run(main())
 
 ### For Users (Home Assistant)
 
-- [User Guide](user/homeassistant_integration.md) - Complete integration guide
+- [User Guide](https://sukramj.dev/homematicip_local/homeassistant_integration/) - Complete integration guide
 - **Features**:
-  - [Actions Reference](user/features/homeassistant_actions.md) - Available Home Assistant actions
-  - [CCU Backup](user/features/backup.md) - Backup agent and manual backup
-  - [Calculated Climate Sensors](user/features/calculated_climate_sensors.md) - Derived climate metrics
-  - [Climate Schedule Card](user/features/climate_schedule_card.md) - Climate schedule UI card
-  - [Device Configuration Panel](user/features/config_panel.md) - Device configuration in HA
-  - [Optimistic Updates](user/features/optimistic_updates.md) - Instant UI feedback and rollback
-  - [Schedule Card](user/features/schedule_card.md) - Schedule management UI card
-  - [Week Profile](user/features/week_profile.md) - Weekly schedule management
+  - [Actions Reference](https://sukramj.dev/homematicip_local/features/homeassistant_actions/) - Available Home Assistant actions
+  - [CCU Backup](https://sukramj.dev/homematicip_local/features/backup/) - Backup agent and manual backup
+  - [Calculated Climate Sensors](https://sukramj.dev/homematicip_local/features/calculated_climate_sensors/) - Derived climate metrics
+  - [Climate Schedule Card](https://sukramj.dev/homematicip_local/features/climate_schedule_card/) - Climate schedule UI card
+  - [Device Configuration Panel](https://sukramj.dev/homematicip_local/features/config_panel/) - Device configuration in HA
+  - [Optimistic Updates](https://sukramj.dev/homematicip_local/features/optimistic_updates/) - Instant UI feedback and rollback
+  - [Schedule Card](https://sukramj.dev/homematicip_local/features/schedule_card/) - Schedule management UI card
+  - [Week Profile](https://sukramj.dev/homematicip_local/features/week_profile/) - Weekly schedule management
 - [Troubleshooting](troubleshooting/index.md) - Common issues and solutions
-- [FAQ](faq.md) - Frequently asked questions
+- [FAQ](https://sukramj.dev/homematicip_local/faq/) - Frequently asked questions
 - [Glossary](reference/glossary.md) - Terminology reference
 
 ### For Developers (Library Usage)
@@ -127,7 +127,7 @@ This documentation covers **two related but separate projects**:
 
 ### Which documentation do I need?
 
-- **Home Assistant user?** → Start with the [User Guide](user/homeassistant_integration.md)
+- **Home Assistant user?** → Start with the [User Guide](https://sukramj.dev/homematicip_local/homeassistant_integration/)
 - **Building a Python application?** → See [Quick Start](quickstart.md) and [Consumer API](developer/consumer_api.md)
 - **Contributing code?** → Check the [Contributor Guide](contributor/contributing.md)
 

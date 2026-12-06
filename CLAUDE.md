@@ -221,7 +221,7 @@ script/                      Dev scripts (linters, generators, bootstrap, …).
 - `docs/contributor/` — `contributing.md`, `dev-environment.md`, `git-workflow.md`, `release_process.md`, `coding/` (docstring standards & templates, naming, i18n), `testing/`
 - `docs/developer/` — backend_detection, consumer_api, error_handling, extension_points, homeassistant_lifecycle, homematicip_local_api_usage, incident_system
 - `docs/reference/` — glossary, common operations, API reference (`api/`)
-- `docs/user/` — user-facing device support, HA integration, features, troubleshooting
+- The Home Assistant user guide (device support, setup, features, troubleshooting, FAQ) lives in the integration's repository (`homematicip_local/docs/`, https://sukramj.dev/homematicip_local/). A change a Home Assistant user can notice is documented there; `mkdocs.yml` redirects the old `user/` and `faq` URLs
 - `docs/migrations/` — migration guides for breaking changes
 - `docs/plans/`, `docs/review/`, `docs/troubleshooting/`, `docs/hooks/`, `docs/includes/` — supporting content
 

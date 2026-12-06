@@ -75,7 +75,7 @@ asyncio.run(main())
 
 1. Durch die IP-Adresse oder den Hostnamen der CCU ersetzen
 2. Groß-/Kleinschreibung beachten! Genau wie in der CCU angezeigt verwenden
-3. Siehe [Sicherheit](user/advanced/security.md) für Passwortanforderungen
+3. Siehe [Sicherheit](https://sukramj.dev/homematicip_local/de/advanced/security/) für Passwortanforderungen
 
 **Ausgabe:**
 
@@ -232,4 +232,4 @@ if __name__ == "__main__":
 - [Erste Schritte](getting_started.md) - Detaillierte Einrichtungsanleitung
 - [Gängige Operationen](reference/common_operations.md) - Weitere Codebeispiele
 - [Consumer API](developer/consumer_api.md) - Vollständige API-Dokumentation
-- [Häufige Fragen](faq.md) - Antworten auf gängige Fragen
+- [Häufige Fragen](https://sukramj.dev/homematicip_local/de/faq/) - Antworten auf gängige Fragen

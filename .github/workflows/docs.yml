@@ -55,6 +55,7 @@ jobs:
             mkdocs-material \
             mkdocs-minify-plugin \
             mkdocs-static-i18n \
+            mkdocs-redirects \
             pymdown-extensions \
             pillow \
             cairosvg \

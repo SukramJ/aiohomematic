@@ -28,7 +28,7 @@ This project is the modern successor to [pyhomematic](https://github.com/danielp
 | Section                                                                         | Description                                        |
 | ------------------------------------------------------------------------------- | -------------------------------------------------- |
 | [Getting Started](https://sukramj.dev/aiohomematic/getting_started/)            | Installation and first steps                       |
-| [User Guide](https://sukramj.dev/aiohomematic/user/homeassistant_integration/)  | Home Assistant integration and device topics       |
+| [User Guide](https://sukramj.dev/homematicip_local/)                            | Home Assistant integration and device topics       |
 | [Developer Guide](https://sukramj.dev/aiohomematic/developer/consumer_api/)     | API reference for library consumers                |
 | [Contributor Guide](https://sukramj.dev/aiohomematic/contributor/contributing/) | Dev environment, coding standards, release process |
 | [Architecture & ADRs](https://sukramj.dev/aiohomematic/architecture/)           | System design and decision records                 |
@@ -70,7 +70,7 @@ Additional entry points in this repository: [`CLAUDE.md`](CLAUDE.md) (AI assista
 └────────────────────────────────────────────────────────────┘
 ```
 
-CUxD and CCU-Jack use JSON-RPC and receive events via MQTT forwarded by the Home Assistant integration — see [CUxD and CCU-Jack](https://sukramj.dev/aiohomematic/user/advanced/cuxd_ccu_jack/) for details.
+CUxD and CCU-Jack use JSON-RPC and receive events via MQTT forwarded by the Home Assistant integration — see [CUxD and CCU-Jack](https://sukramj.dev/homematicip_local/advanced/cuxd_ccu_jack/) for details.
 
 ### Why Two Projects?
 
@@ -106,7 +106,7 @@ Use the Home Assistant custom integration **Homematic(IP) Local**:
 2. Restart Home Assistant.
 3. Configure the integration under **Settings** → **Devices & Services** → **Add Integration**.
 
-See the [Integration Guide](https://sukramj.dev/aiohomematic/user/homeassistant_integration/) for detailed instructions.
+See the [Integration Guide](https://sukramj.dev/homematicip_local/homeassistant_integration/) for detailed instructions.
 
 ## For Developers
 

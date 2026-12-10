@@ -1,3 +1,15 @@
+# Version 2026.12.3 (2026-12-10)
+
+## What's Changed
+
+### Fixed
+
+- **The firmware update data point reports a firmware change again.** Since the unified subscription architecture
+  (2026.3, #3081), `DpUpdate` no longer followed its device's firmware changes. After a firmware update, an update
+  entity in Home Assistant kept the old installed version and the "update available" state until it was updated by hand
+  or the integration was reloaded. A registered `DpUpdate` now publishes `DataPointStateChangedEvent` whenever the
+  device's firmware, available firmware, firmware update state or updatability changes (#3544).
+
 # Version 2026.12.2 (2026-12-04)
 
 ## What's Changed

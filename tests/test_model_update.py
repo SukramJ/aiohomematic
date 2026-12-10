@@ -10,6 +10,9 @@ of handlers, and refresh/update methods.
 from collections.abc import Callable
 from typing import Any
 
+import pytest
+
+from aiohomematic.central.events import DataPointStateChangedEvent
 from aiohomematic.const import HMIP_FIRMWARE_UPDATE_IN_PROGRESS_STATES, HMIP_FIRMWARE_UPDATE_READY_STATES, Interface
 from aiohomematic.model.update import DpUpdate
 from aiohomematic.type_aliases import FirmwareUpdateHandler, UnsubscribeCallback
@@ -164,3 +167,91 @@ class TestUpdateDataPoint:
 
         # update_firmware forwards to device
         assert await dp.update_firmware(refresh_after_update_intervals=(1, 2)) is True
+
+
+class TestUpdateDataPointFirmwareChange:
+    """A firmware change of the device reaches the consumers of its DpUpdate."""
+
+    @staticmethod
+    def _change_firmware(*, device: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Let the description registry return a new FIRMWARE for the device."""
+        from aiohomematic.store.persistent import DeviceDescriptionRegistry
+
+        changed = dict(device._device_description)  # type: ignore[attr-defined]
+        changed["FIRMWARE"] = "99.9.9"
+
+        def _changed(self: Any, *, interface_id: str, address: str) -> dict[str, Any]:
+            return dict(changed)
+
+        monkeypatch.setattr(DeviceDescriptionRegistry, "get_device_description", _changed)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        (
+            "address_device_translation",
+            "do_mock_client",
+            "ignore_devices_on_create",
+            "un_ignore_list",
+        ),
+        [({"VCU2128127"}, True, None, None)],
+    )
+    async def test_firmware_change_after_unregister_is_not_published(
+        self, central_client_factory_with_homegear_client: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An unregistered DpUpdate drops its firmware subscription."""
+        central, _, _ = central_client_factory_with_homegear_client
+        device = central.device_coordinator.get_device(address="VCU2128127")
+        dp = device.update_data_point
+        assert dp is not None
+
+        received: list[DataPointStateChangedEvent] = []
+        unsubscribe = central.event_bus.subscribe(
+            event_type=DataPointStateChangedEvent,
+            event_key=dp.unique_id,
+            handler=lambda *, event: received.append(event),
+        )
+        dp.register()
+        dp.unregister()
+
+        self._change_firmware(device=device, monkeypatch=monkeypatch)
+        device.refresh_firmware_data()
+        await central.looper.block_till_done()
+
+        assert not received
+        unsubscribe()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        (
+            "address_device_translation",
+            "do_mock_client",
+            "ignore_devices_on_create",
+            "un_ignore_list",
+        ),
+        [({"VCU2128127"}, True, None, None)],
+    )
+    async def test_firmware_change_publishes_state_changed(
+        self, central_client_factory_with_homegear_client: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A registered DpUpdate publishes DataPointStateChangedEvent when the firmware changes."""
+        central, _, _ = central_client_factory_with_homegear_client
+        device = central.device_coordinator.get_device(address="VCU2128127")
+        dp = device.update_data_point
+        assert dp is not None
+
+        received: list[DataPointStateChangedEvent] = []
+        unsubscribe = central.event_bus.subscribe(
+            event_type=DataPointStateChangedEvent,
+            event_key=dp.unique_id,
+            handler=lambda *, event: received.append(event),
+        )
+        dp.register()
+
+        self._change_firmware(device=device, monkeypatch=monkeypatch)
+        device.refresh_firmware_data()
+        await central.looper.block_till_done()
+
+        assert dp.firmware == "99.9.9"
+        assert received, "DpUpdate must publish DataPointStateChangedEvent when the device firmware changes."
+        dp.unregister()
+        unsubscribe()

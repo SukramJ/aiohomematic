@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2021-2026
 """
-Contract test for the ``fetch_all_device_data.fn`` ReGa bulk-load script (v2.5).
+Contract test for the ``fetch_all_device_data.fn`` ReGa bulk-load script (v2.6).
 
 The script runs on the CCU and cannot be executed in Python, so this contract
-pins the two source-level invariants that protect against the #3228 placeholder
-regression:
+pins the source-level invariants of the bulk result:
 
 1. **VirtualDevices gate** — a data point on the ``VirtualDevices`` interface
    must additionally carry a valid ``LastTimestamp()``. Heating groups expose a
@@ -17,6 +16,9 @@ regression:
    has a numeric ``VarType`` and is preserved, so legitimate zero readings are
    no longer conflated with not-yet-measured values (the flaw of the bare
    ``vDPValue == ""`` check, see #3228).
+3. **Quoted text values** — a non-empty text value of a data point that is not
+   a string (e.g. an ENUM value-list name) is written as a JSON string, so it
+   cannot make the bulk result invalid JSON (#1448).
 """
 
 from pathlib import Path
@@ -31,13 +33,25 @@ def _normalized_source() -> str:
 
 
 class TestFetchAllDeviceDataScript:
-    """Contract for the bulk-load script's #3228 safeguards."""
+    """Contract for the bulk-load script's safeguards."""
 
     def test_empty_value_detected_via_vartype(self) -> None:
         """An empty value is only coerced to ``0`` for a string script variable (#3228)."""
         source = _normalized_source()
         assert "vDP_Value.VarType()" in source
         assert '(iDP_Value_VarType == 4) && (vDP_Value == "")' in source
+
+    def test_non_numeric_value_is_quoted(self) -> None:
+        """
+        A non-empty text value of a non-string data point is written as a JSON string (#1448).
+
+        The CCU can hold a value-list name instead of an index for an ENUM (e.g.
+        ``VALVE_STATE`` = ``STATE_NOT_AVAILABLE`` on a FALMOT channel without an
+        actuator). Written bare, it made the whole bulk result invalid JSON.
+        """
+        source = _normalized_source()
+        assert '(((iDP_Value_Type != 2) && (iDP_Value_VarType == 4)) && (vDP_Value != ""))' in source
+        assert "vDP_Value = '\"' # vDP_Value.UriEncode() # '\"';" in source
 
     def test_script_exists(self) -> None:
         """The bulk-load script ships with the package."""

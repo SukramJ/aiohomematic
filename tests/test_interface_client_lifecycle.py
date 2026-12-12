@@ -1128,6 +1128,7 @@ class _ExtendedFakeBackend(_FakeBackend):
     def __init__(self) -> None:
         super().__init__()
         self._all_device_data: dict[str, Any] | None = {"dev1:1": {"LEVEL": 0.5}}
+        self._all_device_data_error: Exception | None = None
         self._device_details: list[dict[str, Any]] | None = [
             {
                 "address": "dev1",
@@ -1152,6 +1153,8 @@ class _ExtendedFakeBackend(_FakeBackend):
     async def get_all_device_data(self, *, interface: Any) -> dict[str, Any] | None:
         """Return configurable all-device-data result."""
         self.calls.append(("get_all_device_data", interface))
+        if self._all_device_data_error is not None:
+            raise self._all_device_data_error
         return self._all_device_data
 
     async def get_device_details(self, *, addresses: tuple[str, ...] | None = None) -> list[dict[str, Any]] | None:
@@ -1267,6 +1270,27 @@ class TestFetchAllDeviceData:
         await client.fetch_all_device_data()
 
         assert len(central._tracking_data_cache.add_data_calls) == 0
+
+    @pytest.mark.asyncio
+    async def test_fetch_all_device_data_failure_does_not_raise(self, caplog: pytest.LogCaptureFixture) -> None:
+        """
+        A failed bulk fetch must not abort the start of the central (#1448).
+
+        The bulk fetch is an optimisation: without it, the values are read per
+        data point. A ClientException (e.g. an unparsable script result) is logged
+        and swallowed, nothing is cached.
+        """
+        from aiohomematic.exceptions import ClientException
+
+        central = _ExtendedFakeCentral()
+        backend = _ExtendedFakeBackend()
+        backend._all_device_data_error = ClientException("GET_ALL_DEVICE_DATA failed")
+        client = _create_extended_interface_client(central, backend)
+
+        await client.fetch_all_device_data()
+
+        assert len(central._tracking_data_cache.add_data_calls) == 0
+        assert "FETCH_ALL_DEVICE_DATA failed" in caplog.text
 
     @pytest.mark.asyncio
     async def test_fetch_all_device_data_no_data_returned(self) -> None:

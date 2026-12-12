@@ -356,8 +356,25 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         return await self._backend.execute_program(pid=pid)
 
     async def fetch_all_device_data(self) -> None:
-        """Fetch all device data from the backend."""
-        if all_device_data := await self._backend.get_all_device_data(interface=self.interface):
+        """
+        Fetch all device data from the backend.
+
+        The bulk fetch only saves the per-data-point reads, so a failed fetch
+        (e.g. a script result that is not valid JSON) is logged and must not abort
+        the start of the central: without the snapshot the values are read per
+        data point (#1448).
+        """
+        try:
+            all_device_data = await self._backend.get_all_device_data(interface=self.interface)
+        except ClientException as cex:
+            _LOGGER.warning(  # i18n-log: ignore
+                "FETCH_ALL_DEVICE_DATA failed: %s [%s] for %s, values are read per data point",
+                cex.name,
+                extract_exc_args(exc=cex),
+                self.interface_id,
+            )
+            return
+        if all_device_data:
             self._central.cache_coordinator.data_cache.add_data(
                 interface=self.interface, all_device_data=all_device_data
             )

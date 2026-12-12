@@ -10,7 +10,7 @@
 !# Dieses Homematic-Script gibt eine Liste aller Datenpunkte, die zur Laufzeit einen validen Zeitstempel haben, als JSON String aus.
 !#
 !# modified by: SukramJ https://github.com/SukramJ && Baxxy13 https://github.com/Baxxy13
-!# v2.5 - 06/2026
+!# v2.6 - 12/2026
 !#
 !# Das Interface wird durch die Integration an 'sUse_Interface' übergeben.
 !# Nutzbare Interfaces: BidCos-RF, BidCos-Wired, HmIP-RF, VirtualDevices, CUxD, CCU-Jack
@@ -78,6 +78,10 @@ if (oInterface) {
                     if ((iDP_Value_VarType == 4) && (vDP_Value == "")) {
                       !# Sonderpruefung auf String Scriptvariable und Leerstring
                       vDP_Value = 0;
+                    }
+                    if (((iDP_Value_Type != 2) && (iDP_Value_VarType == 4)) && (vDP_Value != "")) {
+                      !# Text-Wert eines Nicht-String-Datenpunkts (z.B. ENUM-Name STATE_NOT_AVAILABLE) als JSON-String
+                      vDP_Value = '"' # vDP_Value.UriEncode() # '"';
                     }
                   }
                   if (bDPFirst) {

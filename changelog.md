@@ -1,3 +1,18 @@
+# Version 2026.12.4 (2026-12-12)
+
+## What's Changed
+
+### Fixed
+
+- **A failed bulk value fetch no longer stops the central from starting.** Since the legacy client was removed
+  (2026.1, #2839), an error of `fetch_all_device_data` (e.g. a script result that is not valid JSON) propagated
+  out of `start_clients()` and left the central in `initializing` with all devices unavailable. The error is now
+  logged as a warning and the values are read per data point, as before 2026.1 (homematicip_local#1448).
+- **`fetch_all_device_data.fn` v2.6 quotes text values of non-string data points.** The CCU can hold a value-list
+  name instead of an index for an ENUM (seen for `VALVE_STATE` = `STATE_NOT_AVAILABLE` on a HmIP-FALMOT-C12 channel
+  without an actuator); written bare, it made the whole bulk result invalid JSON (homematicip_local#1448,
+  #3248).
+
 # Version 2026.12.3 (2026-12-10)
 
 ## What's Changed

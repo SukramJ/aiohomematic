@@ -11,6 +11,7 @@ Public API of this module is defined by __all__.
 """
 
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 import logging
 from typing import Final, cast
 
@@ -59,10 +60,12 @@ def create_custom_data_point(
     """
     device_profile = device_config.profile_type
     profile_config = get_profile_config(profile_type=device_profile)
+    channel_types = _get_channel_types(device=channel.device)
 
     # Set up channel groups on the device
     _add_channel_groups_to_device(
         device=channel.device,
+        channel_types=channel_types,
         profile_config=profile_config,
         device_config=device_config,
     )
@@ -72,6 +75,7 @@ def create_custom_data_point(
 
     # Determine which channels are relevant for this data point
     relevant = _get_relevant_channels(
+        channel_types=channel_types,
         profile_config=profile_config,
         device_config=device_config,
     )
@@ -79,8 +83,12 @@ def create_custom_data_point(
     if channel.no not in relevant:
         return
 
-    # Create the rebased channel group
-    channel_group = rebase_channel_group(profile_config=profile_config, group_no=group_no)
+    # Create the rebased channel group, reduced to the channels the device confirms
+    channel_group = _confirm_channel_group(
+        channel_group=rebase_channel_group(profile_config=profile_config, group_no=group_no),
+        channel_types=channel_types,
+        profile_config=profile_config,
+    )
 
     # Get rebased additional data points
     custom_data_point_def = _rebase_additional_data_points(
@@ -139,56 +147,263 @@ def _instantiate_custom_data_point(
         ) from exc
 
 
-def _add_channel_groups_to_device(
+@dataclass(frozen=True, kw_only=True, slots=True)
+class _ResolvedChannelGroup:
+    """One channel group as the device confirms it, in absolute channel numbers."""
+
+    primary_channel: int
+    state_channel: int | None
+    secondary_channels: tuple[int, ...]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class UnconfirmedChannel:
+    """A channel a profile names for a role that the device does not confirm."""
+
+    profile_type: DeviceProfile
+    role: str
+    channel_no: int
+    channel_type: str | None
+
+
+_ROLE_PRIMARY: Final = "primary"
+_ROLE_SECONDARY: Final = "secondary"
+_ROLE_STATE: Final = "state"
+
+
+def _get_channel_types(*, device: DeviceProtocol) -> Mapping[int, str]:
+    """Return the channel type of every numbered channel of the device."""
+    return {channel.no: channel.type_name for channel in device.channels.values() if channel.no is not None}
+
+
+def _channel_fits(*, channel_types: Mapping[int, str], channel_no: int, accepted_types: tuple[str, ...]) -> bool:
+    """Return if the device carries the channel with an accepted type. No accepted types accept any type."""
+    if (channel_type := channel_types.get(channel_no)) is None:
+        return False
+    return not accepted_types or channel_type in accepted_types
+
+
+def _resolve_channel_groups(
     *,
-    device: DeviceProtocol,
+    channel_types: Mapping[int, str],
     profile_config: ProfileConfig,
     device_config: DeviceConfig,
-) -> None:
-    """Add channel group mappings to the device."""
+) -> tuple[_ResolvedChannelGroup, ...]:
+    """
+    Return the channel groups of a profile that the device confirms.
+
+    The channel numbers of a profile are candidates. A candidate is bound if the
+    device carries the channel and the role accepts its channel type. A group without
+    a confirmed primary channel does not exist. This is the only place that decides
+    the membership of a channel group.
+    """
     cg = profile_config.channel_group
-
     if (primary_channel := cg.primary_channel) is None:
-        return
+        return ()
 
+    groups: list[_ResolvedChannelGroup] = []
     for conf_channel in device_config.channels:
         if conf_channel is None:
             continue
+        primary = conf_channel + primary_channel
+        if not _channel_fits(channel_types=channel_types, channel_no=primary, accepted_types=cg.primary_channel_types):
+            continue
+        state: int | None = None
+        if cg.state_channel_offset is not None and _channel_fits(
+            channel_types=channel_types,
+            channel_no=conf_channel + cg.state_channel_offset,
+            accepted_types=cg.state_channel_types,
+        ):
+            state = conf_channel + cg.state_channel_offset
+        groups.append(
+            _ResolvedChannelGroup(
+                primary_channel=primary,
+                state_channel=state,
+                secondary_channels=tuple(
+                    conf_channel + sec_channel
+                    for sec_channel in cg.secondary_channels
+                    if _channel_fits(
+                        channel_types=channel_types,
+                        channel_no=conf_channel + sec_channel,
+                        accepted_types=cg.secondary_channel_types,
+                    )
+                ),
+            )
+        )
+    return tuple(groups)
 
-        group_no = conf_channel + primary_channel
+
+def get_unconfirmed_channels(
+    *,
+    channel_types: Mapping[int, str],
+    profile_config: ProfileConfig,
+    device_config: DeviceConfig,
+) -> tuple[UnconfirmedChannel, ...]:
+    """
+    Return the channels a profile names that the device does not confirm.
+
+    The state and secondary channels of a group without a confirmed primary channel
+    are not listed, the missing primary channel stands for the whole group.
+    """
+    cg = profile_config.channel_group
+    if (primary_channel := cg.primary_channel) is None:
+        return ()
+
+    def _unconfirmed(*, role: str, channel_no: int) -> UnconfirmedChannel:
+        return UnconfirmedChannel(
+            profile_type=profile_config.profile_type,
+            role=role,
+            channel_no=channel_no,
+            channel_type=channel_types.get(channel_no),
+        )
+
+    unconfirmed: list[UnconfirmedChannel] = []
+    for conf_channel in device_config.channels:
+        if conf_channel is None:
+            continue
+        primary = conf_channel + primary_channel
+        if not _channel_fits(channel_types=channel_types, channel_no=primary, accepted_types=cg.primary_channel_types):
+            unconfirmed.append(_unconfirmed(role=_ROLE_PRIMARY, channel_no=primary))
+            continue
+        if cg.state_channel_offset is not None and not _channel_fits(
+            channel_types=channel_types,
+            channel_no=conf_channel + cg.state_channel_offset,
+            accepted_types=cg.state_channel_types,
+        ):
+            unconfirmed.append(_unconfirmed(role=_ROLE_STATE, channel_no=conf_channel + cg.state_channel_offset))
+        unconfirmed.extend(
+            _unconfirmed(role=_ROLE_SECONDARY, channel_no=conf_channel + sec_channel)
+            for sec_channel in cg.secondary_channels
+            if not _channel_fits(
+                channel_types=channel_types,
+                channel_no=conf_channel + sec_channel,
+                accepted_types=cg.secondary_channel_types,
+            )
+        )
+    return tuple(unconfirmed)
+
+
+def log_unconfirmed_channels(*, device: DeviceProtocol) -> None:
+    """Log the channels the profiles of a device name that the device does not confirm."""
+    if not _LOGGER.isEnabledFor(logging.DEBUG):
+        return
+    channel_types = _get_channel_types(device=device)
+    for device_config in DeviceProfileRegistry.get_configs(model=device.model):
+        for unconfirmed in get_unconfirmed_channels(
+            channel_types=channel_types,
+            profile_config=get_profile_config(profile_type=device_config.profile_type),
+            device_config=device_config,
+        ):
+            _LOGGER.debug(
+                "CREATE_CUSTOM_DATA_POINTS: %s %s: profile %s does not bind channel %i as %s channel (channel type %s)",
+                device.model,
+                device.address,
+                unconfirmed.profile_type,
+                unconfirmed.channel_no,
+                unconfirmed.role,
+                unconfirmed.channel_type,
+            )
+
+
+def _add_channel_groups_to_device(
+    *,
+    device: DeviceProtocol,
+    channel_types: Mapping[int, str],
+    profile_config: ProfileConfig,
+    device_config: DeviceConfig,
+) -> None:
+    """Add the channel groups the device confirms to the device."""
+    for group in _resolve_channel_groups(
+        channel_types=channel_types,
+        profile_config=profile_config,
+        device_config=device_config,
+    ):
+        group_no = group.primary_channel
         device.add_channel_to_group(channel_no=group_no, group_no=group_no)
 
-        if cg.state_channel_offset is not None:
-            device.add_channel_to_group(channel_no=conf_channel + cg.state_channel_offset, group_no=group_no)
+        if group.state_channel is not None:
+            device.add_channel_to_group(channel_no=group.state_channel, group_no=group_no)
 
-        for sec_channel in cg.secondary_channels:
-            device.add_channel_to_group(channel_no=conf_channel + sec_channel, group_no=group_no)
+        for sec_channel in group.secondary_channels:
+            device.add_channel_to_group(channel_no=sec_channel, group_no=group_no)
 
 
 def _get_relevant_channels(
     *,
+    channel_types: Mapping[int, str],
     profile_config: ProfileConfig,
     device_config: DeviceConfig,
 ) -> set[int | None]:
-    """Return the set of channels that are relevant for this data point."""
+    """
+    Return the set of channels that are relevant for this data point.
 
+    These are the primary and secondary channels of every channel group the device
+    confirms. A profile without a primary channel, or a registration without a
+    channel number, has no channel group; it stays relevant for the channel ``None``.
+    """
     cg = profile_config.channel_group
-    primary_channel = cg.primary_channel
-
-    # Collect all definition channels (primary + secondary)
-    def_channels: list[int | None] = [primary_channel]
-    def_channels.extend(cg.secondary_channels)
-
-    # Calculate relevant channels by combining definition and config channels
     relevant: set[int | None] = set()
-    for def_ch in def_channels:
-        for conf_ch in device_config.channels:
-            if def_ch is not None and conf_ch is not None:
-                relevant.add(def_ch + conf_ch)
-            else:
-                relevant.add(None)
+
+    if cg.primary_channel is None or None in device_config.channels:
+        relevant.add(None)
+
+    if cg.primary_channel is None:
+        relevant.update(
+            conf_channel + sec_channel
+            for conf_channel in device_config.channels
+            if conf_channel is not None
+            for sec_channel in cg.secondary_channels
+            if _channel_fits(
+                channel_types=channel_types,
+                channel_no=conf_channel + sec_channel,
+                accepted_types=cg.secondary_channel_types,
+            )
+        )
+        return relevant
+
+    for group in _resolve_channel_groups(
+        channel_types=channel_types,
+        profile_config=profile_config,
+        device_config=device_config,
+    ):
+        relevant.add(group.primary_channel)
+        relevant.update(group.secondary_channels)
 
     return relevant
+
+
+def _confirm_channel_group(
+    *,
+    channel_group: RebasedChannelGroupConfig,
+    channel_types: Mapping[int, str],
+    profile_config: ProfileConfig,
+) -> RebasedChannelGroupConfig:
+    """Return the rebased channel group reduced to the state and secondary channels the device confirms."""
+    cg = profile_config.channel_group
+    state_channel = channel_group.state_channel
+    if state_channel is not None and not _channel_fits(
+        channel_types=channel_types,
+        channel_no=state_channel,
+        accepted_types=cg.state_channel_types,
+    ):
+        state_channel = None
+    return RebasedChannelGroupConfig(
+        primary_channel=channel_group.primary_channel,
+        secondary_channels=tuple(
+            sec_channel
+            for sec_channel in channel_group.secondary_channels
+            if _channel_fits(
+                channel_types=channel_types,
+                channel_no=sec_channel,
+                accepted_types=cg.secondary_channel_types,
+            )
+        ),
+        state_channel=state_channel,
+        allow_undefined_generic_data_points=channel_group.allow_undefined_generic_data_points,
+        fields=channel_group.fields,
+        channel_fields=channel_group.channel_fields,
+        fixed_channel_fields=channel_group.fixed_channel_fields,
+    )
 
 
 def _rebase_device_config_channels(

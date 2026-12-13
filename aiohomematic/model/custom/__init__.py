@@ -66,6 +66,7 @@ from aiohomematic.model.custom.definition import (
     create_custom_data_points as _create_custom_data_points_for_channel,
     data_point_definition_exists,
     get_required_parameters,
+    log_unconfirmed_channels as _log_unconfirmed_channels,
 )
 from aiohomematic.model.custom.light import (
     FIXED_COLOR_TO_HS_CONVERTER,
@@ -220,6 +221,8 @@ def create_custom_data_points(*, device: DeviceProtocol) -> None:
             device,
             device.model,
         )
+
+        _log_unconfirmed_channels(device=device)
 
         # Create custom data points for each channel
         for channel in device.channels.values():

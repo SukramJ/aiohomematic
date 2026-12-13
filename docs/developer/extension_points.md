@@ -41,6 +41,7 @@ Custom device profiles are used when a specific device (model) requires a bespok
 - A CustomDataPoint instance sits on a Channel and aggregates underlying GenericDataPoints according to a device profile definition.
 - Device profiles are declared in `model/custom/profile.py` as type-safe dataclasses.
 - Device-to-profile mappings are registered via `DeviceProfileRegistry` in each entity module.
+- The channel numbers of a profile are candidates. A channel joins a channel group and gets a custom data point only if the device carries it and the profile accepts its channel type (`primary_channel_types`, `secondary_channel_types`, `state_channel_types` of `ChannelGroupConfig`, see ADR-0026).
 
 ### When to create a custom device profile:
 
@@ -131,6 +132,7 @@ DeviceProfileRegistry.register(
 - Look at existing registrations in `climate.py`, `switch.py`, `cover.py`, etc. for patterns.
 - Use `ExtendedDeviceConfig` when you need additional data points beyond the profile defaults.
 - For multi-channel devices, specify all relevant channels in the `channels` tuple.
+- A data point that is missing on a registered channel: enable debug logging for `aiohomematic.model.custom.definition` and look for `does not bind channel`. The channel type of the device is then not in the type list of the profile.
 - To blacklist a device model, use `DeviceProfileRegistry.blacklist("MODEL-NAME")`.
 
 ---

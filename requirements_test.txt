@@ -5,12 +5,12 @@
 coverage==7.18.0
 freezegun==1.5.5
 mypy==2.4.1
-pip==26.3
-prek==0.6.0
+pip==26.3.1
+prek==0.6.1
 pur==7.4.0
 pylint-per-file-ignores==4.0.0
 pylint-strict-informational==0.1
-pylint==4.1.5
+pylint==4.2.0
 pymdown-extensions==13.1.2
 pyspelling==2.14
 pytest-aiohttp==1.1.1
@@ -19,8 +19,8 @@ pytest-cov==7.1.0
 pytest-rerunfailures==16.7
 pytest-socket==0.8.1
 pytest-timeout==2.4.0
-pytest-xdist==3.8.0
+pytest-xdist==3.9.0
 pytest==9.2.0
 pyyaml==6.0.4
 types-python-slugify==8.0.2.20240310
-uv==0.13.12
+uv==0.13.15

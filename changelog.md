@@ -1,3 +1,11 @@
+# Version 2026.12.5 (2026-12-13)
+
+## What's Changed
+
+### Changed
+
+- Bump openccu-data to 2026.12.0; tooling updates (ruff 0.17.7, pylint 4.2.0, prek 0.6.1, pytest-xdist 3.9.0, uv 0.13.15)
+
 # Version 2026.12.4 (2026-12-12)
 
 ## What's Changed

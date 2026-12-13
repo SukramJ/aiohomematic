@@ -19,7 +19,7 @@ from typing import Any, Final, NamedTuple, Required, TypeAlias, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field as PydanticField
 
-VERSION: Final = "2026.12.4"
+VERSION: Final = "2026.12.5"
 
 # Detect test speedup mode via environment
 _TEST_SPEEDUP: Final = (

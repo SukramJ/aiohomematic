@@ -120,6 +120,16 @@ class ChannelGroupConfig(BaseModel):
     The conversion from relative to absolute channel numbers is performed by
     rebase_channel_group(), which produces a RebasedChannelGroupConfig.
 
+    Channel Types
+    -------------
+    The channel numbers are candidates. ``primary_channel_types``,
+    ``secondary_channel_types`` and ``state_channel_types`` name the channel types
+    (``TYPE`` of the channel's device description) each role accepts. A candidate is
+    bound only if the device carries the channel and its type is accepted, so a model
+    that shares a profile or a model prefix with another family does not inherit a
+    channel that is wrong for it. Without an accepted primary channel the group does
+    not exist on that device.
+
     **Absolute channel numbers** (fixed, not rebased):
     - ``fixed_channel_fields``
 
@@ -141,6 +151,14 @@ class ChannelGroupConfig(BaseModel):
     secondary_channels: tuple[int, ...] = ()
     state_channel_offset: int | None = None
     allow_undefined_generic_data_points: bool = False
+
+    # Channel types each role accepts. The channel numbers above are candidates: a
+    # channel is bound only if the device carries it and its type is listed here.
+    # An empty tuple accepts any type; a registered profile must declare every role
+    # it uses (tests/contract/test_channel_group_types_contract.py).
+    primary_channel_types: tuple[str, ...] = ()
+    secondary_channel_types: tuple[str, ...] = ()
+    state_channel_types: tuple[str, ...] = ()
 
     # Field mappings applied to the primary channel (not channel-specific)
     # Use visible() to force data point visibility.
@@ -273,6 +291,7 @@ ProfileRegistry: TypeAlias = Mapping[DeviceProfile, ProfileConfig]
 IP_BUTTON_LOCK_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.IP_BUTTON_LOCK,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("MAINTENANCE", "MAINTENANCE_BAT_BL", "MAINTENANCE_BAT_CL"),
         allow_undefined_generic_data_points=True,
         fields={
             Field.BUTTON_LOCK: _hidden(parameter=Parameter.GLOBAL_BUTTON_LOCK),
@@ -297,6 +316,9 @@ RF_BUTTON_LOCK_CONFIG: Final = ProfileConfig(
 IP_COVER_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.IP_COVER,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("BLIND_VIRTUAL_RECEIVER", "SHUTTER_VIRTUAL_RECEIVER"),
+        secondary_channel_types=("BLIND_VIRTUAL_RECEIVER", "SHUTTER_VIRTUAL_RECEIVER"),
+        state_channel_types=("BLIND_TRANSMITTER", "SHUTTER_TRANSMITTER"),
         secondary_channels=(1, 2),
         state_channel_offset=ChannelOffset.STATE,
         fields={
@@ -319,6 +341,7 @@ IP_COVER_CONFIG: Final = ProfileConfig(
 RF_COVER_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.RF_COVER,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("BLIND", "JALOUSIE", "WINMATIC"),
         fields={
             Field.DIRECTION: Parameter.DIRECTION,
             Field.LEVEL: Parameter.LEVEL,
@@ -332,6 +355,7 @@ RF_COVER_CONFIG: Final = ProfileConfig(
 IP_HDM_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.IP_HDM,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("SHADING_RECEIVER",),
         channel_fields={
             0: {
                 Field.DIRECTION: Parameter.ACTIVITY_STATE,
@@ -346,6 +370,7 @@ IP_HDM_CONFIG: Final = ProfileConfig(
 IP_GARAGE_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.IP_GARAGE,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("DOOR_RECEIVER",),
         fields={
             Field.DOOR_COMMAND: Parameter.DOOR_COMMAND,
             Field.SECTION: Parameter.SECTION,
@@ -363,6 +388,9 @@ IP_GARAGE_CONFIG: Final = ProfileConfig(
 IP_DIMMER_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.IP_DIMMER,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("BACKLIGHTING_RECEIVER", "DIMMER_VIRTUAL_RECEIVER"),
+        secondary_channel_types=("DIMMER_VIRTUAL_RECEIVER",),
+        state_channel_types=("DIMMER_TRANSMITTER",),
         secondary_channels=(1, 2),
         state_channel_offset=ChannelOffset.STATE,
         fields={
@@ -381,6 +409,7 @@ IP_DIMMER_CONFIG: Final = ProfileConfig(
 RF_DIMMER_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.RF_DIMMER,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("DIMMER", "VIRTUAL_DIMMER"),
         fields={
             Field.GROUP_LEVEL: visible(parameter=Parameter.LEVEL_REAL),
             Field.LEVEL: Parameter.LEVEL,
@@ -393,6 +422,7 @@ RF_DIMMER_CONFIG: Final = ProfileConfig(
 RF_DIMMER_COLOR_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.RF_DIMMER_COLOR,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("DIMMER",),
         fields={
             Field.GROUP_LEVEL: visible(parameter=Parameter.LEVEL_REAL),
             Field.LEVEL: Parameter.LEVEL,
@@ -409,6 +439,7 @@ RF_DIMMER_COLOR_CONFIG: Final = ProfileConfig(
 RF_DIMMER_COLOR_FIXED_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.RF_DIMMER_COLOR_FIXED,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("DIMMER",),
         fields={
             Field.GROUP_LEVEL: visible(parameter=Parameter.LEVEL_REAL),
             Field.LEVEL: Parameter.LEVEL,
@@ -421,6 +452,7 @@ RF_DIMMER_COLOR_FIXED_CONFIG: Final = ProfileConfig(
 RF_DIMMER_COLOR_TEMP_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.RF_DIMMER_COLOR_TEMP,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("DUAL_WHITE_BRIGHTNESS", "VIRTUAL_DUAL_WHITE_BRIGHTNESS"),
         fields={
             Field.GROUP_LEVEL: visible(parameter=Parameter.LEVEL_REAL),
             Field.LEVEL: Parameter.LEVEL,
@@ -436,6 +468,8 @@ RF_DIMMER_COLOR_TEMP_CONFIG: Final = ProfileConfig(
 RF_DIMMER_WITH_VIRT_CHANNEL_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.RF_DIMMER_WITH_VIRT_CHANNEL,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("DIMMER",),
+        secondary_channel_types=("VIRTUAL_DIMMER",),
         secondary_channels=(1, 2),
         fields={
             Field.GROUP_LEVEL: visible(parameter=Parameter.LEVEL_REAL),
@@ -449,6 +483,9 @@ RF_DIMMER_WITH_VIRT_CHANNEL_CONFIG: Final = ProfileConfig(
 IP_FIXED_COLOR_LIGHT_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.IP_FIXED_COLOR_LIGHT,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("DIMMER_VIRTUAL_RECEIVER",),
+        secondary_channel_types=("DIMMER_VIRTUAL_RECEIVER",),
+        state_channel_types=("DIMMER_TRANSMITTER",),
         secondary_channels=(1, 2),
         state_channel_offset=ChannelOffset.STATE,
         fields={
@@ -472,6 +509,7 @@ IP_FIXED_COLOR_LIGHT_CONFIG: Final = ProfileConfig(
 IP_SIMPLE_FIXED_COLOR_LIGHT_WIRED_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.IP_SIMPLE_FIXED_COLOR_LIGHT_WIRED,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("OPTICAL_SIGNAL_RECEIVER",),
         fields={
             Field.COLOR: Parameter.COLOR,
             Field.COLOR_BEHAVIOUR: Parameter.COLOR_BEHAVIOUR,
@@ -501,6 +539,8 @@ IP_SIMPLE_FIXED_COLOR_LIGHT_CONFIG: Final = ProfileConfig(
 IP_RGBW_LIGHT_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.IP_RGBW_LIGHT,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("UNIVERSAL_LIGHT_RECEIVER",),
+        secondary_channel_types=("UNIVERSAL_LIGHT_RECEIVER",),
         secondary_channels=(1, 2, 3),
         fields={
             Field.COLOR_TEMPERATURE: Parameter.COLOR_TEMPERATURE,
@@ -525,6 +565,7 @@ IP_RGBW_LIGHT_CONFIG: Final = ProfileConfig(
 IP_DRG_DALI_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.IP_DRG_DALI,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("UNIVERSAL_LIGHT_RECEIVER",),
         fields={
             Field.COLOR_TEMPERATURE: Parameter.COLOR_TEMPERATURE,
             Field.ON_TIME_VALUE: Parameter.DURATION_VALUE,
@@ -545,6 +586,9 @@ IP_DRG_DALI_CONFIG: Final = ProfileConfig(
 IP_SWITCH_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.IP_SWITCH,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("SWITCH_VIRTUAL_RECEIVER",),
+        secondary_channel_types=("SWITCH_VIRTUAL_RECEIVER",),
+        state_channel_types=("SWITCH_TRANSMITTER",),
         secondary_channels=(1, 2),
         state_channel_offset=ChannelOffset.STATE,
         fields={
@@ -592,6 +636,8 @@ RF_SWITCH_CONFIG: Final = ProfileConfig(
 IP_IRRIGATION_VALVE_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.IP_IRRIGATION_VALVE,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("WATER_SWITCH_VIRTUAL_RECEIVER",),
+        secondary_channel_types=("WATER_SWITCH_VIRTUAL_RECEIVER",),
         secondary_channels=(1, 2),
         fields={
             Field.STATE: Parameter.STATE,
@@ -620,6 +666,7 @@ IP_IRRIGATION_VALVE_CONFIG: Final = ProfileConfig(
 IP_LOCK_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.IP_LOCK,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("DOOR_LOCK_STATE_TRANSMITTER", "DOOR_LOCK_TRANSCEIVER"),
         fields={
             Field.DIRECTION: Parameter.ACTIVITY_STATE,
             Field.LOCK_STATE: Parameter.LOCK_STATE,
@@ -636,6 +683,7 @@ IP_LOCK_CONFIG: Final = ProfileConfig(
 RF_LOCK_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.RF_LOCK,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("KEYMATIC",),
         fields={
             Field.DIRECTION: Parameter.DIRECTION,
             Field.OPEN: Parameter.OPEN,
@@ -657,6 +705,7 @@ RF_LOCK_CONFIG: Final = ProfileConfig(
 IP_ACCESS_PERMISSION_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.IP_ACCESS_PERMISSION,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("ACCESS_RECEIVER", "ACCESS_TRANSCEIVER"),
         # Keep all other generic data points of the device. Devices whose ONLY custom
         # data points are these permission switches (e.g. HmIP-FWI) would otherwise
         # have their unrelated generic data points (access codes, output switches,
@@ -678,6 +727,7 @@ IP_ACCESS_PERMISSION_CONFIG: Final = ProfileConfig(
 IP_SIREN_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.IP_SIREN,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("ALARM_SWITCH_VIRTUAL_RECEIVER",),
         fields={
             Field.ACOUSTIC_ALARM_ACTIVE: Parameter.ACOUSTIC_ALARM_ACTIVE,
             Field.DURATION: Parameter.DURATION_VALUE,
@@ -692,6 +742,7 @@ IP_SIREN_CONFIG: Final = ProfileConfig(
 IP_SIREN_SMOKE_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.IP_SIREN_SMOKE,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("SMOKE_DETECTOR",),
         fields={
             Field.SMOKE_DETECTOR_COMMAND: Parameter.SMOKE_DETECTOR_COMMAND,
             Field.SMOKE_DETECTOR_ALARM_STATUS: visible(parameter=Parameter.SMOKE_DETECTOR_ALARM_STATUS),
@@ -705,6 +756,7 @@ IP_SIREN_SMOKE_CONFIG: Final = ProfileConfig(
 IP_SOUND_PLAYER_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.IP_SOUND_PLAYER,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("ACOUSTIC_SIGNAL_VIRTUAL_RECEIVER",),
         fields={
             Field.DIRECTION: Parameter.ACTIVITY_STATE,
             Field.DURATION_UNIT: Parameter.DURATION_UNIT,
@@ -721,6 +773,7 @@ IP_SOUND_PLAYER_CONFIG: Final = ProfileConfig(
 IP_SOUND_PLAYER_LED_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.IP_SOUND_PLAYER_LED,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("DIMMER_VIRTUAL_RECEIVER",),
         fields={
             Field.COLOR: Parameter.COLOR,
             Field.DIRECTION: Parameter.ACTIVITY_STATE,
@@ -741,6 +794,7 @@ IP_SOUND_PLAYER_LED_CONFIG: Final = ProfileConfig(
 IP_TEXT_DISPLAY_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.IP_TEXT_DISPLAY,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("ACOUSTIC_DISPLAY_RECEIVER",),
         fields={
             Field.ACOUSTIC_NOTIFICATION_SELECTION: Parameter.ACOUSTIC_NOTIFICATION_SELECTION,
             Field.DISPLAY_DATA_ALIGNMENT: Parameter.DISPLAY_DATA_ALIGNMENT,
@@ -765,6 +819,7 @@ IP_TEXT_DISPLAY_CONFIG: Final = ProfileConfig(
 IP_THERMOSTAT_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.IP_THERMOSTAT,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("CLIMATE_TRANSCEIVER", "HEATING_CLIMATECONTROL_TRANSCEIVER"),
         fields={
             Field.ACTIVE_PROFILE: Parameter.ACTIVE_PROFILE,
             Field.BOOST_MODE: Parameter.BOOST_MODE,
@@ -802,6 +857,7 @@ IP_THERMOSTAT_CONFIG: Final = ProfileConfig(
 IP_THERMOSTAT_GROUP_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.IP_THERMOSTAT_GROUP,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("HEATING_CLIMATECONTROL_TRANSCEIVER",),
         fields={
             Field.ACTIVE_PROFILE: Parameter.ACTIVE_PROFILE,
             Field.BOOST_MODE: Parameter.BOOST_MODE,
@@ -834,6 +890,7 @@ IP_THERMOSTAT_GROUP_CONFIG: Final = ProfileConfig(
 RF_THERMOSTAT_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.RF_THERMOSTAT,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("CLIMATECONTROL_RT_TRANSCEIVER", "THERMALCONTROL_TRANSMIT"),
         fields={
             Field.AUTO_MODE: Parameter.AUTO_MODE,
             Field.BOOST_MODE: Parameter.BOOST_MODE,
@@ -863,6 +920,7 @@ RF_THERMOSTAT_CONFIG: Final = ProfileConfig(
 RF_THERMOSTAT_GROUP_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.RF_THERMOSTAT_GROUP,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("CLIMATECONTROL_RT_TRANSCEIVER",),
         fields={
             Field.AUTO_MODE: Parameter.AUTO_MODE,
             Field.BOOST_MODE: Parameter.BOOST_MODE,
@@ -893,6 +951,7 @@ RF_THERMOSTAT_GROUP_CONFIG: Final = ProfileConfig(
 SIMPLE_RF_THERMOSTAT_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.SIMPLE_RF_THERMOSTAT,
     channel_group=ChannelGroupConfig(
+        primary_channel_types=("WEATHER",),
         fields={
             Field.HUMIDITY: visible(parameter=Parameter.HUMIDITY),
             Field.TEMPERATURE: visible(parameter=Parameter.TEMPERATURE),

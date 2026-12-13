@@ -253,7 +253,9 @@ def _compare(*, latest: Mapping[str, _Section], sections: Iterable[_Section]) ->
         for config in configs:
             profile = config.profile_type.value
             profile_config = get_profile_config(profile_type=config.profile_type)
-            relevant = _get_relevant_channels(profile_config=profile_config, device_config=config)
+            relevant = _get_relevant_channels(
+                channel_types=section.channels, profile_config=profile_config, device_config=config
+            )
             base = profile_config.channel_group.primary_channel
             for conf in config.channels:
                 # Same group number as _add_channel_groups_to_device.

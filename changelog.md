@@ -1,3 +1,35 @@
+# Version 2026.12.6 (2026-12-13)
+
+## What's Changed
+
+### Fixed
+
+- **A custom data point binds a channel only if the channel's type fits.** A profile names channel numbers
+  relative to a base channel; they were bound without looking at the device, so a model that shares a profile or a
+  model prefix with another family got channels that are wrong for it. Each profile now declares the channel types
+  its primary, secondary and state channel accept (`ChannelGroupConfig.primary_channel_types`,
+  `secondary_channel_types`, `state_channel_types`, the lists of openccu-loom, which binds channels the same way). A
+  channel joins a channel group and gets a custom data point only if the device has it with an accepted type; a
+  group without an accepted primary channel does not exist. A channel that is not bound is logged at debug level
+  (`CREATE_CUSTOM_DATA_POINTS: … does not bind channel …`). The `unique_id` of every remaining data point is
+  unchanged. ADR: `docs/adr/0026-channel-groups-bind-confirmed-channels.md`.
+
+### Breaking Changes
+
+- **Eight devices of the test fleets change their channel groups** (godevccu fleet, 401 devices; none of the 123
+  devices of the CCU session). Migration guide: `docs/migrations/channel_fit_migration_2026_12.md`.
+  - **HmIP-WGT, HmIP-WGT-A, HmIP-WGTC, HmIP-WGTC-A** (measured on HmIP-WGTC; the other three share its
+    registration): the key channel 1, the switch transmitter 3 and the switch channel 4 are no longer in the
+    backlight's dimmer group 2, which is channel 2 alone; channels 3 and 4 belong to the switch group 4 (channels 3
+    to 6). One multi-channel group is left, so `Device.has_sub_devices` is `False`: a consumer that splits a device
+    into sub devices along its channel groups keeps the entities of these channels on the device itself. The switch
+    on channel 4 is the master of group 4, reads its group state from channel 3 and its name loses `ch4`.
+  - **HmIP-LSC:** the device has one light channel; channel 2 is its week profile channel. The light data point on
+    channel 2 (usage `NO_CREATE`, only a placeholder field, so never an entity) and the schedule channel switches
+    `SCHEDULE_CHANNEL_LOCK_1_2`, `_1_3` and `_1_4` on channel 2 are removed; the week profile targets `1_1` only.
+  - **HM-LC-Dim1L-CV, HM-LC-Dim1L-Pl, HM-LC-Dim1T-CV, HM-LC-Dim1T-FM, HM-LC-Dim1T-Pl, HB-LC-Bl1-Velux:** channels
+    the device does not have are no longer members of its channel group. No data point changes.
+
 # Version 2026.12.5 (2026-12-13)
 
 ## What's Changed

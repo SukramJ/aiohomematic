@@ -159,8 +159,8 @@ class TestCentralGoDevCCU:
         assert usage_types[DataPointUsage.CDP_PRIMARY] == 301
         assert usage_types[DataPointUsage.CDP_SECONDARY] == 168
         assert usage_types[DataPointUsage.CDP_VISIBLE] == 221
-        assert usage_types[DataPointUsage.DATA_POINT] == 4419
-        assert usage_types[DataPointUsage.NO_CREATE] == 4639
+        assert usage_types[DataPointUsage.DATA_POINT] == 4416
+        assert usage_types[DataPointUsage.NO_CREATE] == 4638
 
         assert len(ce_channels) == 139
         assert len(data_point_types) == 6

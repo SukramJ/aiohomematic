@@ -32,3 +32,4 @@ This directory contains Architecture Decision Records (ADRs) for the aiohomemati
 | [0023](0023-paramset-consistency-checker.md)                       | Paramset Consistency Checker                                   | Implemented            |
 | [0024](0024-ccu-translation-extraction.md)                         | CCU Translation Extraction                                     | Implemented            |
 | [0025](0025-cdp-validity-relevant-fields.md)                       | Custom Data Point Validity Gating via Validity-Relevant Fields | Accepted               |
+| [0026](0026-channel-groups-bind-confirmed-channels.md)             | Channel Groups Bind Only the Channels a Device Confirms        | Accepted               |

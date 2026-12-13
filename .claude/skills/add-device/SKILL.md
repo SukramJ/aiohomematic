@@ -41,6 +41,12 @@ DeviceProfileRegistry.register(
 )
 ```
 
+A registered channel is bound only if the device has it and the profile accepts its channel type
+(`primary_channel_types`, `secondary_channel_types`, `state_channel_types` of the profile's `ChannelGroupConfig` in
+`aiohomematic/model/custom/profile.py`, ADR-0026). Check the channel types of the new model in its device
+description. If the profile does not list one of them, the data point is not created: use the matching profile,
+or add the type to the profile and to `tests/contract/test_channel_group_types_contract.py`.
+
 ## Step 2: For Devices with Multiple Configurations
 
 E.g., lock + button lock:

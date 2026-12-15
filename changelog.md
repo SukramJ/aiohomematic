@@ -1,3 +1,16 @@
+# Version 2026.12.7 (2026-12-15)
+
+## What's Changed
+
+### Fixed
+
+- **A whole number written to a FLOAT parameter through `ConfigurationCoordinator.put_paramset` is sent as a float.**
+  The facade checked the values against the paramset description but passed them on unconverted, so a whole number,
+  which arrives from JSON as `int`, went out as XML-RPC `<int>`. The CCU does not store that for a FLOAT MASTER
+  parameter (e.g. `REFERENCE_RUNNING_TIME_TOP_BOTTOM` on HM-LC-Bl1PBU-FM): the value fell back after the write, while
+  `32.1` was stored. INTEGER and FLOAT values are now converted to the described type before the write, with or
+  without `validate` (homematicip_local#1456).
+
 # Version 2026.12.6 (2026-12-13)
 
 ## What's Changed

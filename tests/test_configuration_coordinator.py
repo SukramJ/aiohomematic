@@ -323,6 +323,47 @@ class TestPutParamset:
     """Test ConfigurationCoordinator.put_paramset."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("validate", [True, False])
+    async def test_converts_numeric_values_to_description_type(self, validate: bool) -> None:
+        """Test an int for a FLOAT parameter is sent as float, and a float for an INTEGER as int (#1456)."""
+        coordinator, cp, _, _ = _make_coordinator(
+            channel_paramset_descriptions={
+                ParamsetKey.MASTER: {
+                    "REFERENCE_RUNNING_TIME_TOP_BOTTOM": _make_pd(TYPE=ParameterType.FLOAT, MIN=0.1, MAX=6000.0),
+                    "COUNT": _make_pd(TYPE=ParameterType.INTEGER, MIN=0, MAX=10),
+                    "MODE": _make_pd(TYPE=ParameterType.ENUM, VALUE_LIST=["A", "B"]),
+                },
+            },
+        )
+
+        result = await coordinator.put_paramset(
+            interface_id="iface-1",
+            channel_address="VCU0000001:1",
+            paramset_key=ParamsetKey.MASTER,
+            values={"REFERENCE_RUNNING_TIME_TOP_BOTTOM": 32, "COUNT": 3.0, "MODE": 1, "UNKNOWN": 7},
+            validate=validate,
+        )
+
+        if validate:
+            # UNKNOWN fails validation; check the converted write without it.
+            assert result.success is False
+            result = await coordinator.put_paramset(
+                interface_id="iface-1",
+                channel_address="VCU0000001:1",
+                paramset_key=ParamsetKey.MASTER,
+                values={"REFERENCE_RUNNING_TIME_TOP_BOTTOM": 32, "COUNT": 3.0, "MODE": 1},
+                validate=validate,
+            )
+        assert result.success is True
+        sent = cp.get_client.return_value.put_paramset.call_args.kwargs["values"]
+        assert sent["REFERENCE_RUNNING_TIME_TOP_BOTTOM"] == 32.0
+        assert type(sent["REFERENCE_RUNNING_TIME_TOP_BOTTOM"]) is float
+        assert type(sent["COUNT"]) is int
+        assert sent["MODE"] == 1
+        if not validate:
+            assert sent["UNKNOWN"] == 7
+
+    @pytest.mark.asyncio
     async def test_delegates_to_client(self) -> None:
         """Test client.put_paramset is called with correct arguments."""
         coordinator, cp, _, _ = _make_coordinator(

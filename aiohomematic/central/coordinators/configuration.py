@@ -14,13 +14,14 @@ Public API of this module is defined by __all__.
 """
 
 from collections.abc import Mapping
+import contextlib
 from dataclasses import dataclass
 import inspect
 import logging
 from typing import TYPE_CHECKING, Any, Final
 
 from aiohomematic.ccu_translations import get_channel_type_translation
-from aiohomematic.const import CallSource, Flag, ParameterData, ParamsetKey
+from aiohomematic.const import CallSource, Flag, ParameterData, ParameterType, ParamsetKey
 from aiohomematic.exceptions import BaseHomematicException
 from aiohomematic.interfaces import (
     ClientProviderProtocol,
@@ -28,6 +29,7 @@ from aiohomematic.interfaces import (
     ParamsetDescriptionProviderProtocol,
 )
 from aiohomematic.interfaces.central import ConfigurationFacadeProtocol
+from aiohomematic.model.support import convert_value
 from aiohomematic.parameter_tools import (
     is_parameter_internal,
     is_parameter_visible,
@@ -528,13 +530,17 @@ class ConfigurationCoordinator(ConfigurationFacadeProtocol):
         When *validate* is ``True`` (the default), each value is checked against
         its parameter description before writing. On validation failure the
         write is skipped and the result contains the per-parameter error messages.
+
+        Numeric values are converted to the type of their parameter description
+        in either case: a whole number arrives from JSON as ``int``, and the CCU
+        does not store an XML-RPC ``<int>`` for a FLOAT MASTER parameter.
         """
+        descriptions = self.get_paramset_description(
+            interface_id=interface_id,
+            channel_address=channel_address,
+            paramset_key=paramset_key,
+        )
         if validate:
-            descriptions = self.get_paramset_description(
-                interface_id=interface_id,
-                channel_address=channel_address,
-                paramset_key=paramset_key,
-            )
             if failures := validate_paramset(descriptions=descriptions, values=values):
                 return PutParamsetResult(
                     success=False,
@@ -563,9 +569,22 @@ class ConfigurationCoordinator(ConfigurationFacadeProtocol):
         await client.put_paramset(
             channel_address=channel_address,
             paramset_key_or_link_address=paramset_key,
-            values=values,
+            values=_convert_numeric_values(descriptions=descriptions, values=values),
         )
         return PutParamsetResult(success=True, validated=validate, validation_errors={})
+
+
+def _convert_numeric_values(*, descriptions: Mapping[str, ParameterData], values: dict[str, Any]) -> dict[str, Any]:
+    """Return the values with every INTEGER and FLOAT parameter converted to its described type."""
+    converted: dict[str, Any] = {}
+    for parameter, value in values.items():
+        pd_type = descriptions[parameter].get("TYPE") if parameter in descriptions else None
+        if pd_type in (ParameterType.INTEGER, ParameterType.FLOAT) and not isinstance(value, bool):
+            # A value that cannot be converted is left to the backend's verdict.
+            with contextlib.suppress(TypeError, ValueError):
+                value = convert_value(value=value, target_type=pd_type, value_list=None)
+        converted[parameter] = value
+    return converted
 
 
 __all__ = tuple(

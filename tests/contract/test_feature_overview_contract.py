@@ -130,7 +130,9 @@ class TestCatalogContract:
             assert state is not None
             if state.available != (status == "supported"):
                 mismatches[(variant, feature.key)] = state.available
-        assert mismatches == {k: v for k, v in _KNOWN_DEVIATIONS.items() if k[0] == variant}
+        # Subset, not equality: once openccu-data marks a listed cell conditional, the
+        # deviation disappears without breaking this test on an unpinned openccu-data.
+        assert mismatches.items() <= _KNOWN_DEVIATIONS.items()
 
     def test_enum_values_match_catalog_and_loom(self) -> None:
         """Variants, deliveries and requirement kinds are the catalog's; reasons are loom's four plus two."""

@@ -1,3 +1,21 @@
+# Version 2026.12.8 (2026-12-16)
+
+## What's Changed
+
+### Added
+
+- **`central.feature_overview` says which backend is connected, what it offers right now, and how.** It combines
+  the feature catalog of openccu-data (now required at `>=2026.12.1`) with the central's runtime state: the
+  backend variant (`BackendVariant`: `ccu`, `openccu`, `openccu_ha_app`, `ccu_jack`, `homegear`, the catalog's
+  column keys), the per-interface `BackendCapabilities`, `ccu_type`/`is_ha_app`, the push/poll configuration and
+  the ValueChange probe result. Each catalog feature gets a `FeatureState` `{key, available, reason, delivery,
+poll_interval_s?, unlock[]}`; reasons are openccu-loom's four plus `not_configured` and `probe_failed`, unlock
+  hints name a setting, a capability, the loom path or another variant. `FeatureOverview.as_dict()` carries the
+  catalog document, so a surface can show the own column next to the other variants. CCU-Jack, which reports
+  model "CCU", is the `ccu_jack` variant when only JSON-RPC interfaces are configured. The provider protocol is
+  `FeatureOverviewProviderProtocol` (part of `CentralProtocol`); the ValueChange listener keeps its probe result
+  (`value_change_supported`) instead of only logging it.
+
 # Version 2026.12.7 (2026-12-15)
 
 ## What's Changed

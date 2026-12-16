@@ -68,6 +68,7 @@ class SysvarValueChangeListener:
         "_sysvar_sink",
         "_task",
         "_value_change_client",
+        "_value_change_supported",
     )
 
     def __init__(
@@ -99,6 +100,8 @@ class SysvarValueChangeListener:
         self._failure_logged: bool = False
         # a 404 was answered by an immediate resubscribe, no successful poll since
         self._resubscribed: bool = False
+        # result of the last ValueChange probe; None until a probe answered
+        self._value_change_supported: bool | None = None
 
     @property
     def _ready(self) -> bool:
@@ -115,6 +118,17 @@ class SysvarValueChangeListener:
     def is_active(self) -> bool:
         """Return if the listener has been started and not stopped."""
         return self._active
+
+    @property
+    def value_change_supported(self) -> bool | None:
+        """
+        Return the result of the last ValueChange probe.
+
+        True when the backend offers the ValueChange.* methods, False when it lacks them,
+        None while no probe has answered (setting off, central not ready, or every probe
+        failed with a transport error).
+        """
+        return self._value_change_supported
 
     async def start(self) -> None:
         """Start the listener task."""
@@ -223,7 +237,8 @@ class SysvarValueChangeListener:
                 await asyncio.sleep(VALUE_CHANGE_READY_CHECK_INTERVAL)
                 continue
             try:
-                if not await self._value_change_client.is_value_change_supported():
+                self._value_change_supported = await self._value_change_client.is_value_change_supported()
+                if not self._value_change_supported:
                     _LOGGER.info(
                         i18n.tr(key="log.central.sysvar_value_change.unsupported", name=self._central_info.name)
                     )

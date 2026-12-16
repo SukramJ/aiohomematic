@@ -15,6 +15,9 @@ sVersion = sVersion.Trim();
 
 system.Exec("grep PRODUCT= /VERSION | tr -d '[:space:]' | cut -d= -f2", &sProduct);
 sProduct = sProduct.Trim();
+!# HM Script has no operator precedence and evaluates right to left (eQ-3 HM Script
+!# documentation part 1, 4.1), so !sProduct == "debmatic" reads !(sProduct == "debmatic").
+!# debmatic writes PRODUCT=debmatic to /VERSION and is classified CCU.
 if ((!sProduct.Contains("ccu")) && (!sProduct == "debmatic")) {
     sProduct = "OpenCCU";
 } else {

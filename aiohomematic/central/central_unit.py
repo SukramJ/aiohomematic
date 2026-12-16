@@ -28,6 +28,7 @@ from aiohomematic.central.coordinators import (
 )
 from aiohomematic.central.device_registry import DeviceRegistry
 from aiohomematic.central.events import CentralStateChangedEvent, EventBus, SystemStatusChangedEvent
+from aiohomematic.central.feature_overview import FeatureOverview, build_feature_overview
 from aiohomematic.central.health import CentralHealth, HealthTracker
 from aiohomematic.central.query_facade import DeviceQueryFacade
 from aiohomematic.central.registry import CENTRAL_REGISTRY
@@ -363,6 +364,16 @@ class CentralUnit(
         if not self._xml_rpc_server or not self._xml_rpc_server.no_central_assigned:
             return False
         return self._xml_rpc_server.started
+
+    @property
+    def feature_overview(self) -> FeatureOverview:
+        """Return the backend variant, the runtime state per catalog feature, and the catalog."""
+        return build_feature_overview(
+            clients=self._client_coordinator.clients,
+            primary_client=self._client_coordinator.primary_client,
+            config=self._config,
+            value_change_supported=self._sysvar_value_change_listener.value_change_supported,
+        )
 
     @property
     def has_ping_pong(self) -> bool:

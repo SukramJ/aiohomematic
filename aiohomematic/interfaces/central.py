@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     )
     from aiohomematic.central.coordinators.link import DeviceLink, LinkableChannel
     from aiohomematic.central.events import EventBus
+    from aiohomematic.central.feature_overview import FeatureOverview
     from aiohomematic.client import InterfaceConfig
     from aiohomematic.interfaces import (
         CallbackDataPointProtocol,
@@ -346,6 +347,20 @@ class SystemInfoProviderProtocol(Protocol):
     @abstractmethod
     def system_information(self) -> SystemInformation:
         """Get system information."""
+
+
+@runtime_checkable
+class FeatureOverviewProviderProtocol(Protocol):
+    """
+    Protocol for accessing the feature overview of the connected backend.
+
+    Implemented by CentralUnit.
+    """
+
+    @property
+    @abstractmethod
+    def feature_overview(self) -> FeatureOverview:
+        """Get the backend variant, the runtime state per catalog feature, and the catalog."""
 
 
 @runtime_checkable
@@ -1208,6 +1223,7 @@ class CentralProtocol(
     DeviceDataRefresherProtocol,
     DeviceProviderProtocol,
     EventBusProviderProtocol,
+    FeatureOverviewProviderProtocol,
     FileOperationsProtocol,
     SystemInfoProviderProtocol,
     # From interfaces/client.py
@@ -1231,6 +1247,7 @@ class CentralProtocol(
         - CentralInfoProtocol: Central system identification (includes state)
         - ConfigProviderProtocol: Configuration access
         - SystemInfoProviderProtocol: Backend system information
+        - FeatureOverviewProviderProtocol: Backend variant and runtime feature state
 
     **Event System:**
         - EventBusProviderProtocol: Access to the central event bus

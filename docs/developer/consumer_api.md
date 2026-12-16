@@ -367,6 +367,27 @@ if availability.has_signal_info:
 
 ---
 
+## Feature Overview
+
+`central.feature_overview` (`FeatureOverviewProviderProtocol`) tells a surface which backend is connected,
+what it offers right now and how each feature is delivered. It is derived from the openccu-data feature
+catalog and the central's runtime state; see `aiohomematic/central/feature_overview.py`.
+
+```python
+overview = central.feature_overview
+overview.variant          # BackendVariant: catalog column of the own system (ccu, openccu, ccu_jack, ...)
+state = overview.get(key="system.backup.create")
+state.available, state.reason, state.delivery, state.unlock
+overview.as_dict()        # JSON: backend, variant, features[...], and the catalog for the comparison columns
+```
+
+A feature state is `{key, available, reason, delivery, poll_interval_s?, unlock[]}`. `reason` is one of
+`not_supported_by_system`, `not_ready`, `not_configured` (a setting is off) and `probe_failed` (the setting is
+on, the backend lacks the method); `missing_scope` and `addon_not_running` exist for openccu-loom parity.
+`unlock` hints name a setting (`config`), a capability, the `loom` path or another `variant`.
+
+---
+
 ## Layer 2: Protocol Interfaces
 
 For advanced use cases requiring minimal coupling and maximum testability.

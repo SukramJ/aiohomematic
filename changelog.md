@@ -1,3 +1,16 @@
+# Version 2026.12.9 (2026-12-16)
+
+## What's Changed
+
+### Fixed
+
+- **A weekly-program slot set to "Dauerhaft" (permanent) no longer drops out of the simple schedule.** The CCU
+  stores "Dauerhaft" as time base 1 h with factor 31, which the reader turned into `"31h"` and the validator then
+  rejected, so every such slot vanished and `get_schedule` returned an empty schedule (homematicip_local#1461).
+  The pair now reads back as the reserved word `"permanent"`, on `duration` and `ramp_time`, and
+  `"permanent"` (case-insensitive) is written as that pair — the same spelling the openccu-loom daemon uses.
+  `None` keeps its meaning: no value is sent and the device's pair is left as it is.
+
 # Version 2026.12.8 (2026-12-16)
 
 ## What's Changed

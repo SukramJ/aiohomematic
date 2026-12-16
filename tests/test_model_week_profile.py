@@ -1210,6 +1210,29 @@ class TestClimateWeekProfileIntegration:
 class TestDefaultWeekProfileConversion:
     """Test DefaultWeekProfile conversion methods with SimpleSchedule format."""
 
+    def test_convert_dict_to_raw_schedule_permanent(self):
+        """A "permanent" duration and ramp time are written as (HOUR_1, 31)."""
+        schedule_data = SimpleSchedule(
+            entries={
+                1: SimpleScheduleEntry(
+                    weekdays=["MONDAY"],
+                    time="06:30",
+                    target_channels=["1_1"],
+                    level=1.0,
+                    duration="PERMANENT",
+                    ramp_time="permanent",
+                ),
+            }
+        )
+
+        assert schedule_data.entries[1].duration == "permanent"
+        result = DefaultWeekProfile.convert_dict_to_raw_schedule(schedule_data=schedule_data)
+
+        assert result["01_WP_DURATION_BASE"] == int(TimeBase.HOUR_1)
+        assert result["01_WP_DURATION_FACTOR"] == 31
+        assert result["01_WP_RAMP_TIME_BASE"] == int(TimeBase.HOUR_1)
+        assert result["01_WP_RAMP_TIME_FACTOR"] == 31
+
     def test_convert_dict_to_raw_schedule_switch(self):
         """Test converting SimpleSchedule to raw format."""
         schedule_data = SimpleSchedule(
@@ -1233,6 +1256,29 @@ class TestDefaultWeekProfileConversion:
         assert result["01_WP_LEVEL"] == 1.0
         assert result["01_WP_FIXED_HOUR"] == 10
         assert result["01_WP_FIXED_MINUTE"] == 30
+
+    def test_convert_dict_to_raw_schedule_without_duration_sends_no_duration(self):
+        """duration=None leaves the device's duration untouched: no DURATION keys are sent."""
+        schedule_data = SimpleSchedule(
+            entries={
+                1: SimpleScheduleEntry(
+                    weekdays=["MONDAY"],
+                    time="06:30",
+                    target_channels=["1_1"],
+                    level=1.0,
+                ),
+            }
+        )
+
+        result = DefaultWeekProfile.convert_dict_to_raw_schedule(schedule_data=schedule_data)
+
+        assert "01_WP_DURATION_BASE" not in result
+        assert "01_WP_DURATION_FACTOR" not in result
+
+    def test_convert_duration_permanent(self):
+        """The reserved word "permanent" encodes as the CCU's (HOUR_1, 31) pair."""
+        assert convert_duration_to_base_factor(duration_str="permanent") == (TimeBase.HOUR_1, 31)
+        assert convert_duration_to_base_factor(duration_str=" Permanent ") == (TimeBase.HOUR_1, 31)
 
     def test_convert_duration_promotes_base_when_factor_exceeds_30(self):
         """Values that exceed factor=30 in the natural unit promote to a larger TimeBase."""
@@ -1293,6 +1339,47 @@ class TestDefaultWeekProfileConversion:
         assert entry.time == "10:30"
         assert entry.level == 1.0
         assert entry.condition == "fixed_time"
+
+    def test_convert_raw_to_dict_schedule_permanent_duration(self):
+        """(HOUR_1, 31) is the CCU's "Dauerhaft" and reads back as "permanent" (#1461)."""
+        raw_schedule = {
+            "01_WP_WEEKDAY": 127,
+            "01_WP_TARGET_CHANNELS": 1,
+            "01_WP_LEVEL": 1.0,
+            "01_WP_FIXED_HOUR": 6,
+            "01_WP_FIXED_MINUTE": 30,
+            "01_WP_CONDITION": 0,
+            "01_WP_ASTRO_TYPE": 0,
+            "01_WP_ASTRO_OFFSET": 0,
+            "01_WP_DURATION_BASE": 7,
+            "01_WP_DURATION_FACTOR": 31,
+        }
+
+        for domain in (None, DataPointCategory.SWITCH):
+            result = DefaultWeekProfile.convert_raw_to_dict_schedule(raw_schedule=raw_schedule, domain=domain)
+            assert 1 in result.entries
+            assert result.entries[1].duration == "permanent"
+
+    def test_convert_raw_to_dict_schedule_permanent_ramp_time(self):
+        """(HOUR_1, 31) on the ramp time pair reads back as "permanent" too."""
+        raw_schedule = {
+            "01_WP_WEEKDAY": 127,
+            "01_WP_TARGET_CHANNELS": 1,
+            "01_WP_LEVEL": 1.0,
+            "01_WP_FIXED_HOUR": 6,
+            "01_WP_FIXED_MINUTE": 30,
+            "01_WP_CONDITION": 0,
+            "01_WP_ASTRO_TYPE": 0,
+            "01_WP_ASTRO_OFFSET": 0,
+            "01_WP_RAMP_TIME_BASE": 7,
+            "01_WP_RAMP_TIME_FACTOR": 31,
+        }
+
+        result = DefaultWeekProfile.convert_raw_to_dict_schedule(
+            raw_schedule=raw_schedule, domain=DataPointCategory.LIGHT
+        )
+
+        assert result.entries[1].ramp_time == "permanent"
 
     def test_convert_raw_to_dict_schedule_with_astro(self):
         """Test converting raw schedule with astro condition to SimpleSchedule."""
@@ -1355,6 +1442,29 @@ class TestDefaultWeekProfileConversion:
         result = DefaultWeekProfile._convert_schedule_entries(values=raw_values)
         assert result["01_WP_LEVEL"] == 1.5
         assert result["02_WP_LEVEL"] == 2
+
+    def test_permanent_duration_round_trip(self):
+        """A permanent slot read from the CCU is written back unchanged."""
+        raw_schedule = {
+            "01_WP_WEEKDAY": 127,
+            "01_WP_TARGET_CHANNELS": 1,
+            "01_WP_LEVEL": 0.0,
+            "01_WP_FIXED_HOUR": 1,
+            "01_WP_FIXED_MINUTE": 0,
+            "01_WP_CONDITION": 0,
+            "01_WP_ASTRO_TYPE": 0,
+            "01_WP_ASTRO_OFFSET": 0,
+            "01_WP_DURATION_BASE": 7,
+            "01_WP_DURATION_FACTOR": 31,
+        }
+
+        schedule = DefaultWeekProfile.convert_raw_to_dict_schedule(
+            raw_schedule=raw_schedule, domain=DataPointCategory.SWITCH
+        )
+        result = DefaultWeekProfile.convert_dict_to_raw_schedule(schedule_data=schedule)
+
+        assert result["01_WP_DURATION_BASE"] == 7
+        assert result["01_WP_DURATION_FACTOR"] == 31
 
     def test_simple_schedule_duration_format(self):
         """Test duration and ramp_time format validation."""

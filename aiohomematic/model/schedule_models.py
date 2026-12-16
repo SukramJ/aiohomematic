@@ -197,11 +197,22 @@ _TIME_PATTERN: Final = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 # Duration pattern: number + unit (ms, s, min, h)
 _DURATION_PATTERN: Final = re.compile(r"^(\d+)\s*(ms|s|min|h)$")
 
-# Maximum DURATION_FACTOR / RAMP_TIME_FACTOR accepted by the CCU firmware.
-# Values above this are silently clamped by the device (factor=31 is reserved
-# as a "permanent" sentinel for lock channels), so the encoder must keep
-# factor <= 30 by selecting the appropriate TimeBase.
+# Largest DURATION_FACTOR / RAMP_TIME_FACTOR that denotes a timed duration.
+# Factor 31 is spoken for: with TimeBase.HOUR_1 it is the CCU's "Dauerhaft"
+# (see PERMANENT_DURATION), so the encoder keeps a timed value at factor <= 30
+# by selecting the appropriate TimeBase.
 _MAX_DURATION_FACTOR: Final[int] = 30
+
+# Reserved duration / ramp_time value for a switch point that does not expire.
+# The CCU's weekly-program editor offers "Dauerhaft" as the alternative to
+# entering a duration and writes exactly (HOUR_1, 31) for it
+# (www/config/easymodes/js/HmIPWeeklyProgram.js, _getDurationMode). The same
+# word is what the openccu-loom daemon reads back for that pair, on both the
+# duration and the ramp time, so both backends report one schedule alike.
+# ``None`` keeps its meaning: no value, the device's pair is left untouched.
+PERMANENT_DURATION: Final = "permanent"
+_PERMANENT_TIME_BASE: Final = TimeBase.HOUR_1
+_PERMANENT_FACTOR: Final = 31
 
 # TimeBase ordered by ascending granularity, with each base expressed in
 # 100ms units. Used by the encoder when promoting to a larger base because the
@@ -493,10 +504,13 @@ class SimpleScheduleEntry(_JsonSerializableMixin, BaseModel):
         Also verifies that the value is encodable as ``(TimeBase, factor)`` with
         ``factor <= 30``. Values that exceed the CCU max factor for every base
         (e.g., "31h") are rejected here rather than silently clamped on the
-        device. Use ``duration=None`` to express "permanent" / no duration.
+        device. ``"permanent"`` (case-insensitive) is the CCU's "Dauerhaft" and
+        is normalised to lower case; ``None`` means no duration.
         """
         if v is None:
             return None
+        if v.strip().lower() == PERMANENT_DURATION:
+            return PERMANENT_DURATION
         if not _DURATION_PATTERN.match(v):
             raise ValueError(i18n.tr(key="exception.model.schedule.invalid_duration_format", duration=v))
         # Probe the encoder so unencodable values fail at validation time.
@@ -709,7 +723,7 @@ def convert_duration_to_base_factor(*, duration_str: str) -> tuple[TimeBase, int
     Convert human-readable duration to TimeBase enum and factor.
 
     Picks the smallest TimeBase where ``factor <= 30`` and the value divides
-    evenly. The CCU firmware caps DURATION_FACTOR at 30 (factor=31 is reserved
+    evenly. The reserved word ``"permanent"`` maps to the CCU's (HOUR_1, 31). The CCU firmware caps DURATION_FACTOR at 30 (factor=31 is reserved
     as a "permanent" sentinel for lock channels), so values that don't fit
     within a base unit must be promoted to the next-larger base.
 
@@ -728,6 +742,8 @@ def convert_duration_to_base_factor(*, duration_str: str) -> tuple[TimeBase, int
         (TimeBase.MIN_5, 8)
 
     """
+    if duration_str.strip().lower() == PERMANENT_DURATION:
+        return _PERMANENT_TIME_BASE, _PERMANENT_FACTOR
     if not (match := _DURATION_PATTERN.match(duration_str)):
         raise ValueError(i18n.tr(key="exception.model.schedule.invalid_duration_format", duration=duration_str))
 
@@ -864,19 +880,27 @@ def convert_str_to_astro(*, astro_str: str) -> AstroType:
     return _ASTRO_STR_TO_ENUM.get(astro_str, AstroType.SUNRISE)
 
 
+def _decode_time_pair(*, base_raw: object, factor_raw: object) -> str | None:
+    """Return the duration string for a raw (TimeBase, factor) pair, or None if unset."""
+    if base_raw is None or not isinstance(factor_raw, (int, float)):
+        return None
+    if isinstance(base_raw, int):
+        base = TimeBase(base_raw)
+    elif isinstance(base_raw, TimeBase):
+        base = base_raw
+    else:
+        base = TimeBase.MS_100
+    if base == _PERMANENT_TIME_BASE and int(factor_raw) == _PERMANENT_FACTOR:
+        return PERMANENT_DURATION
+    return convert_base_factor_to_duration(base=base, factor=int(factor_raw))
+
+
 def _extract_ramp_time(*, group_data: dict[ScheduleField, object]) -> str | None:
     """Extract ramp_time from raw group data, or None if unset/invalid."""
-    ramp_base_raw = group_data.get(ScheduleField.RAMP_TIME_BASE)
-    ramp_factor_raw = group_data.get(ScheduleField.RAMP_TIME_FACTOR)
-    if ramp_base_raw is None or not isinstance(ramp_factor_raw, (int, float)):
-        return None
-    if isinstance(ramp_base_raw, int):
-        ramp_base = TimeBase(ramp_base_raw)
-    elif isinstance(ramp_base_raw, TimeBase):
-        ramp_base = ramp_base_raw
-    else:
-        ramp_base = TimeBase.MS_100
-    return convert_base_factor_to_duration(base=ramp_base, factor=int(ramp_factor_raw))
+    return _decode_time_pair(
+        base_raw=group_data.get(ScheduleField.RAMP_TIME_BASE),
+        factor_raw=group_data.get(ScheduleField.RAMP_TIME_FACTOR),
+    )
 
 
 def convert_raw_group_to_simple_entry(
@@ -967,14 +991,8 @@ def convert_raw_group_to_simple_entry(
             permission_val = detect_lock_permission(level=level)
         # Duration is not user-visible for locks (part of action encoding)
     # Non-lock: extract optional duration as human-readable string
-    elif duration_base_raw is not None and isinstance(duration_factor_raw, (int, float)):
-        if isinstance(duration_base_raw, int):
-            duration_base = TimeBase(duration_base_raw)
-        elif isinstance(duration_base_raw, TimeBase):
-            duration_base = duration_base_raw
-        else:
-            duration_base = TimeBase.MS_100
-        duration = convert_base_factor_to_duration(base=duration_base, factor=int(duration_factor_raw))
+    else:
+        duration = _decode_time_pair(base_raw=duration_base_raw, factor_raw=duration_factor_raw)
 
     # Extract optional level_2 (for covers)
     # Clamp to [0.0, 1.0] — some devices (e.g. HmIP-BROLL) report values like 1.01

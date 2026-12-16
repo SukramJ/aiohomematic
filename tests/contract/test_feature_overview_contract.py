@@ -13,8 +13,7 @@ The contract ensures that:
 1. Every key of the openccu-data feature catalog has a runtime check (the catalog leads)
 2. The enums carry the catalog's values verbatim (variants, deliveries, requirement kinds)
    and openccu-loom's four feature reasons
-3. With the default capabilities each variant's runtime state matches its catalog cell,
-   except for the deviations listed here
+3. With the default capabilities each variant's runtime state matches its catalog cell
 4. The JSON shape of a feature state is {key, available, reason, delivery, poll_interval_s?, unlock[]}
 5. CentralUnit implements FeatureOverviewProviderProtocol
 
@@ -47,13 +46,6 @@ from aiohomematic.interfaces import CentralProtocol, FeatureOverviewProviderProt
 
 # openccu-loom pkg/hmenum/feature.go, FeatureReason values.
 _LOOM_REASONS: Final = frozenset({"not_supported_by_system", "missing_scope", "not_ready", "addon_not_running"})
-
-# Runtime state that deviates from the catalog cell with the default capabilities:
-# (variant, key) -> runtime availability. CCU-Jack values are polled unless the
-# integration delivers them through MQTT (interfaces_requiring_periodic_refresh).
-_KNOWN_DEVIATIONS: Final[dict[tuple[str, str], bool]] = {
-    ("ccu_jack", "device.values.push"): False,
-}
 
 
 def _config() -> Any:
@@ -113,7 +105,7 @@ class TestCatalogContract:
 
     @pytest.mark.parametrize("variant", sorted(_SETUPS))
     def test_default_capabilities_match_catalog(self, variant: str) -> None:
-        """With default capabilities every supported/unsupported cell matches, bar the listed deviations."""
+        """With default capabilities every supported/unsupported cell matches, without exception."""
         client, probe = _SETUPS[variant]
         overview = build_feature_overview(
             clients=[client],
@@ -130,9 +122,7 @@ class TestCatalogContract:
             assert state is not None
             if state.available != (status == "supported"):
                 mismatches[(variant, feature.key)] = state.available
-        # Subset, not equality: once openccu-data marks a listed cell conditional, the
-        # deviation disappears without breaking this test on an unpinned openccu-data.
-        assert mismatches.items() <= _KNOWN_DEVIATIONS.items()
+        assert mismatches == {}
 
     def test_enum_values_match_catalog_and_loom(self) -> None:
         """Variants, deliveries and requirement kinds are the catalog's; reasons are loom's four plus two."""

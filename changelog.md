@@ -5,7 +5,7 @@
 ### Added
 
 - **`central.feature_overview` says which backend is connected, what it offers right now, and how.** It combines
-  the feature catalog of openccu-data (now required at `>=2026.12.1`) with the central's runtime state: the
+  the feature catalog of openccu-data (now required at `>=2026.12.2`) with the central's runtime state: the
   backend variant (`BackendVariant`: `ccu`, `openccu`, `openccu_ha_app`, `ccu_jack`, `homegear`, the catalog's
   column keys), the per-interface `BackendCapabilities`, `ccu_type`/`is_ha_app`, the push/poll configuration and
   the ValueChange probe result. Each catalog feature gets a `FeatureState` `{key, available, reason, delivery,

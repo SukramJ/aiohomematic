@@ -71,6 +71,7 @@ from aiohomematic.central.config_builder import CentralConfigBuilder, Validation
 from aiohomematic.central.connection_state import CentralConnectionState, ConnectionProblemIssuer
 from aiohomematic.central.decorators import callback_backend_system, callback_event
 from aiohomematic.central.device_registry import DeviceRegistry
+from aiohomematic.central.feature_overview import FeatureOverview, FeatureState, FeatureUnlock
 from aiohomematic.central.health import CentralHealth, ConnectionHealth, HealthTracker
 from aiohomematic.central.query_facade import DeviceQueryFacade
 from aiohomematic.central.registry import CENTRAL_REGISTRY
@@ -91,6 +92,10 @@ __all__ = [
     # Decorators
     "callback_backend_system",
     "callback_event",
+    # Feature overview
+    "FeatureOverview",
+    "FeatureState",
+    "FeatureUnlock",
     # Health
     "CentralHealth",
     "ConnectionHealth",

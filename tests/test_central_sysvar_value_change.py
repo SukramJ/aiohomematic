@@ -224,11 +224,13 @@ async def test_unsupported_backend_ends_task(harness: _Harness, caplog: pytest.L
     """is_value_change_supported False ends the task with one INFO log and no subscribe."""
     caplog.set_level(logging.INFO, logger=_LOGGER_NAME)
     harness.client.supported = False
+    assert harness.listener.value_change_supported is None
     await harness.listener.start()
     task = harness.listener._task
     assert task is not None
     await asyncio.wait_for(task, timeout=2.0)
     assert harness.log == [("supported",)]
+    assert harness.listener.value_change_supported is False
     assert len(_records(caplog, logging.INFO)) == 1
     assert _records(caplog, logging.WARNING) == []
 
@@ -239,6 +241,7 @@ async def test_resync_before_first_poll(harness: _Harness) -> None:
     harness.client.get_values_results.append(_changes(("1", 5)))
     await harness.listener.start()
     await _wait_until(lambda: harness.client.polls_waiting == 1)
+    assert harness.listener.value_change_supported is True
     assert harness.log == [
         ("supported",),
         ("subscribe", "c1"),

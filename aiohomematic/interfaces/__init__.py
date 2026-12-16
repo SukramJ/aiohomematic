@@ -18,6 +18,7 @@ Protocol Categories
     - `CentralInfoProtocol`: Central system identification (name, model, version, state)
     - `ConfigProviderProtocol`: Configuration access (config property)
     - `SystemInfoProviderProtocol`: Backend system information
+    - `FeatureOverviewProviderProtocol`: Backend variant and runtime feature state
 
 **Event System:**
     Protocols for event publishing and subscription.
@@ -182,6 +183,7 @@ from aiohomematic.interfaces.central import (
     EventBusProviderProtocol,
     EventPublisherProtocol,
     EventSubscriptionManagerProtocol,
+    FeatureOverviewProviderProtocol,
     FileOperationsProtocol,
     HubDataFetcherProtocol,
     HubDataPointManagerProtocol,
@@ -285,6 +287,7 @@ __all__ = [
     "CentralInfoProtocol",
     "ConfigProviderProtocol",
     "ConfigurationFacadeProtocol",
+    "FeatureOverviewProviderProtocol",
     "LinkFacadeProtocol",
     "SystemInfoProviderProtocol",
     # Client composite

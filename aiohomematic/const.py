@@ -19,7 +19,7 @@ from typing import Any, Final, NamedTuple, Required, TypeAlias, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field as PydanticField
 
-VERSION: Final = "2026.12.7"
+VERSION: Final = "2026.12.8"
 
 # Detect test speedup mode via environment
 _TEST_SPEEDUP: Final = (
@@ -407,6 +407,74 @@ class CCUType(StrEnum):
     OPENCCU = "OpenCCU"
     OPENCCU_LITE = "OpenCCU-lite"
     UNKNOWN = "Unknown"
+
+
+@unique
+class BackendVariant(StrEnum):
+    """
+    Enum with the system variants of the openccu-data feature catalog.
+
+    The values are the catalog's variant keys, so a consumer can look up the catalog column
+    of its own system. CCU covers CCU2/CCU3, piVCCU and debmatic. OPENCCU_LITE is never
+    detected by aiohomematic; it exists for consumers that reach such a system through
+    another backend. UNKNOWN is not a catalog variant: nothing is connected yet, or the
+    backend did not say what it is.
+    """
+
+    CCU = "ccu"
+    CCU_JACK = "ccu_jack"
+    HOMEGEAR = "homegear"
+    OPENCCU = "openccu"
+    OPENCCU_HA_APP = "openccu_ha_app"
+    OPENCCU_LITE = "openccu_lite"
+    UNKNOWN = "unknown"
+
+
+@unique
+class FeatureDelivery(StrEnum):
+    """Enum with the ways a feature's data reaches the central (catalog ``delivery`` values)."""
+
+    HYBRID = "hybrid"
+    ON_DEMAND = "on_demand"
+    POLL = "poll"
+    PUSH = "push"
+
+
+@unique
+class FeatureReason(StrEnum):
+    """
+    Enum with the reasons a feature is not available right now.
+
+    The first four are openccu-loom's ``hmenum.FeatureReason`` values verbatim; aiohomematic
+    itself reports only NOT_SUPPORTED_BY_SYSTEM, NOT_READY, NOT_CONFIGURED and PROBE_FAILED.
+    """
+
+    ADDON_NOT_RUNNING = "addon_not_running"
+    MISSING_SCOPE = "missing_scope"
+    NOT_CONFIGURED = "not_configured"
+    NOT_READY = "not_ready"
+    NOT_SUPPORTED_BY_SYSTEM = "not_supported_by_system"
+    PROBE_FAILED = "probe_failed"
+
+
+@unique
+class FeatureUnlockKind(StrEnum):
+    """
+    Enum with the kinds of an unlock hint for a feature that is not available.
+
+    The first six are the requirement kinds of the openccu-data feature catalog; VARIANT
+    names another system variant that offers the feature, PATH another access path
+    (``loom``) that offers it on the own system.
+    """
+
+    ADDON = "addon"
+    BACKEND = "backend"
+    CAPABILITY = "capability"
+    CONFIG = "config"
+    PATH = "path"
+    SCOPE = "scope"
+    SYSTEM = "system"
+    VARIANT = "variant"
 
 
 @unique

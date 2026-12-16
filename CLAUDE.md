@@ -124,7 +124,7 @@ devices. It powers the Home Assistant integration "Homematic(IP) Local".
 
 ```python
 aiohttp>=3.12.0         # Async HTTP client
-openccu-data>=2026.4.1  # CCU translation/easymode data (extract + custom overrides)
+openccu-data>=2026.12.1 # CCU translation/easymode data, feature catalog
 orjson>=3.11.0          # Fast JSON serialization (optional fast extra)
 pydantic>=2.10.0        # Data validation using Python type hints
 python-slugify>=8.0.0   # URL-safe string conversion

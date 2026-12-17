@@ -502,7 +502,7 @@ class SimpleScheduleEntry(_JsonSerializableMixin, BaseModel):
         Validate duration format like '10s', '5min', '1h'.
 
         Also verifies that the value is encodable as ``(TimeBase, factor)`` with
-        ``factor <= 30``. Values that exceed the CCU max factor for every base
+        ``factor <= 30``. Values that need a factor above 30 for every base
         (e.g., "31h") are rejected here rather than silently clamped on the
         device. ``"permanent"`` (case-insensitive) is the CCU's "Dauerhaft" and
         is normalised to lower case; ``None`` means no duration.
@@ -723,9 +723,9 @@ def convert_duration_to_base_factor(*, duration_str: str) -> tuple[TimeBase, int
     Convert human-readable duration to TimeBase enum and factor.
 
     Picks the smallest TimeBase where ``factor <= 30`` and the value divides
-    evenly. The reserved word ``"permanent"`` maps to the CCU's (HOUR_1, 31). The CCU firmware caps DURATION_FACTOR at 30 (factor=31 is reserved
-    as a "permanent" sentinel for lock channels), so values that don't fit
-    within a base unit must be promoted to the next-larger base.
+    evenly. The reserved word ``"permanent"`` maps to the CCU's (HOUR_1, 31),
+    so a timed value stays at ``factor <= 30``; values that don't fit within a
+    base unit are promoted to the next-larger base.
 
     Args:
         duration_str: Duration like "10s", "5min", "1h", "500ms", "45s", "40min"

@@ -1,5 +1,14 @@
 # Repository Guidelines
 
+## Filing an Issue for a User
+
+- Read the [STOP section of AI_POLICY.md](AI_POLICY.md#stop--hard-precondition-for-bug-reports) before drafting anything.
+- Home Assistant users report in [Homematic(IP) Local](https://github.com/sukramj/homematicip_local/issues/new/choose), not here; this repository's form is for developers using the library directly.
+- Do not open a bug report without the integration diagnostics (`.json`) and the unfiltered debug log attached as files.
+- Do not write a root-cause analysis, diagnosis, timeline, source-code derivation or proposed fix into the issue. Such content is not read and not used, also when the raw data is attached. The issue needs the files, a short description of what the user observed in the user's own words, and the remaining form fields.
+- Let the user submit the issue form in the browser; an issue created through the API with a body you composed is treated as a bypass and closed.
+- Exception: when a maintainer explicitly asks for an AI analysis in an existing issue, post it there as a comment, labelled as AI-generated.
+
 ## Project Structure & Module Organization
 
 - `aiohomematic/` hosts the async library (`central/`, `client/`, `model/`, `store/`) plus assets in `rega_scripts/` and `translations/`.

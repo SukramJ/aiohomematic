@@ -2,11 +2,13 @@
 # Copyright (c) 2021-2026
 """Comprehensive tests for week_profile module."""
 
+import logging
 from typing import cast
 from unittest.mock import MagicMock
 
 import pytest
 
+from aiohomematic import i18n
 from aiohomematic.const import (
     DEFAULT_CLIMATE_FILL_TEMPERATURE,
     DataPointCategory,
@@ -1275,6 +1277,15 @@ class TestDefaultWeekProfileConversion:
         assert "01_WP_DURATION_BASE" not in result
         assert "01_WP_DURATION_FACTOR" not in result
 
+    def test_convert_duration_factor_31_below_hour(self):
+        """Factor 31 is a timed value at every TimeBase but HOUR_1, where it means "permanent"."""
+        assert convert_duration_to_base_factor(duration_str="31s") == (TimeBase.SEC_1, 31)
+        assert convert_duration_to_base_factor(duration_str="155s") == (TimeBase.SEC_5, 31)
+        assert convert_duration_to_base_factor(duration_str="31min") == (TimeBase.MIN_1, 31)
+        assert convert_duration_to_base_factor(duration_str="3100ms") == (TimeBase.MS_100, 31)
+        with pytest.raises(ValueError, match="not representable|out_of_range"):
+            convert_duration_to_base_factor(duration_str="31h")
+
     def test_convert_duration_permanent(self):
         """The reserved word "permanent" encodes as the CCU's (HOUR_1, 31) pair."""
         assert convert_duration_to_base_factor(duration_str="permanent") == (TimeBase.HOUR_1, 31)
@@ -1292,11 +1303,11 @@ class TestDefaultWeekProfileConversion:
         assert convert_duration_to_base_factor(duration_str="300s") == (TimeBase.SEC_10, 30)
 
     def test_convert_duration_rejects_unrepresentable_values(self):
-        """Values that exceed factor=30 in every TimeBase are rejected."""
+        """Values that fit no TimeBase are rejected."""
         # 31h is the CCU "permanent" sentinel and must not be encoded as duration.
         with pytest.raises(ValueError, match="not representable|out_of_range"):
             convert_duration_to_base_factor(duration_str="31h")
-        # 301s is not divisible by any TimeBase that fits within factor=30.
+        # 301s is not divisible by any TimeBase that fits within the factor range.
         with pytest.raises(ValueError, match="not representable|out_of_range"):
             convert_duration_to_base_factor(duration_str="301s")
         # Sub-100ms granularity is not representable.
@@ -1340,6 +1351,50 @@ class TestDefaultWeekProfileConversion:
         assert entry.level == 1.0
         assert entry.condition == "fixed_time"
 
+    def test_convert_raw_to_dict_schedule_encodable_pair_unchanged(self):
+        """An encodable pair such as (MIN_1, 5) still reads as its duration."""
+        raw_schedule = {
+            "01_WP_WEEKDAY": 127,
+            "01_WP_TARGET_CHANNELS": 1,
+            "01_WP_LEVEL": 1.0,
+            "01_WP_FIXED_HOUR": 6,
+            "01_WP_FIXED_MINUTE": 30,
+            "01_WP_CONDITION": 0,
+            "01_WP_ASTRO_TYPE": 0,
+            "01_WP_ASTRO_OFFSET": 0,
+            "01_WP_DURATION_BASE": 4,
+            "01_WP_DURATION_FACTOR": 5,
+        }
+
+        result = DefaultWeekProfile.convert_raw_to_dict_schedule(raw_schedule=raw_schedule, domain=None)
+        assert result.entries[1].duration == "5min"
+
+    def test_convert_raw_to_dict_schedule_factor_31_reads_as_duration(self):
+        """(SEC_1, 31) is a value the CCU's editor can write; it reads as "31s" and round-trips."""
+        raw_schedule = {
+            "01_WP_WEEKDAY": 127,
+            "01_WP_TARGET_CHANNELS": 1,
+            "01_WP_LEVEL": 1.0,
+            "01_WP_FIXED_HOUR": 6,
+            "01_WP_FIXED_MINUTE": 30,
+            "01_WP_CONDITION": 0,
+            "01_WP_ASTRO_TYPE": 0,
+            "01_WP_ASTRO_OFFSET": 0,
+            "01_WP_DURATION_BASE": 1,
+            "01_WP_DURATION_FACTOR": 31,
+            "01_WP_RAMP_TIME_BASE": 2,
+            "01_WP_RAMP_TIME_FACTOR": 31,
+        }
+
+        schedule = DefaultWeekProfile.convert_raw_to_dict_schedule(
+            raw_schedule=raw_schedule, domain=DataPointCategory.LIGHT
+        )
+        assert schedule.entries[1].duration == "31s"
+        assert schedule.entries[1].ramp_time == "155s"
+        result = DefaultWeekProfile.convert_dict_to_raw_schedule(schedule_data=schedule)
+        assert (result["01_WP_DURATION_BASE"], result["01_WP_DURATION_FACTOR"]) == (1, 31)
+        assert (result["01_WP_RAMP_TIME_BASE"], result["01_WP_RAMP_TIME_FACTOR"]) == (2, 31)
+
     def test_convert_raw_to_dict_schedule_permanent_duration(self):
         """(HOUR_1, 31) is the CCU's "Dauerhaft" and reads back as "permanent" (#1461)."""
         raw_schedule = {
@@ -1380,6 +1435,37 @@ class TestDefaultWeekProfileConversion:
         )
 
         assert result.entries[1].ramp_time == "permanent"
+
+    def test_convert_raw_to_dict_schedule_unencodable_pair_keeps_slot(self, caplog):
+        """A pair beyond the factor range with no encoding reads as None and keeps the slot."""
+        raw_schedule = {
+            "01_WP_WEEKDAY": 127,
+            "01_WP_TARGET_CHANNELS": 1,
+            "01_WP_LEVEL": 1.0,
+            "01_WP_FIXED_HOUR": 6,
+            "01_WP_FIXED_MINUTE": 30,
+            "01_WP_CONDITION": 0,
+            "01_WP_ASTRO_TYPE": 0,
+            "01_WP_ASTRO_OFFSET": 0,
+            "01_WP_DURATION_BASE": 1,
+            "01_WP_DURATION_FACTOR": 37,
+            "01_WP_RAMP_TIME_BASE": 2,
+            "01_WP_RAMP_TIME_FACTOR": 37,
+        }
+
+        i18n.set_locale(locale="en")
+        with caplog.at_level(logging.WARNING, logger="aiohomematic.model.schedule_models"):
+            result = DefaultWeekProfile.convert_raw_to_dict_schedule(
+                raw_schedule=raw_schedule, domain=DataPointCategory.LIGHT
+            )
+
+        assert 1 in result.entries
+        assert result.entries[1].duration is None
+        assert result.entries[1].ramp_time is None
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 2
+        assert "SEC_1" in warnings[0].getMessage()
+        assert "37" in warnings[0].getMessage()
 
     def test_convert_raw_to_dict_schedule_with_astro(self):
         """Test converting raw schedule with astro condition to SimpleSchedule."""

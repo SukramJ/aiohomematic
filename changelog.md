@@ -1,3 +1,19 @@
+# Version 2026.12.10 (2026-12-18)
+
+## What's Changed
+
+### Fixed
+
+- **A weekly-program duration or ramp time with factor 31 is read and written as a timed value.** The CCU's
+  paramset descriptions declare DURATION_FACTOR and RAMP_TIME_FACTOR as 0..31 and its weekly-program editor accepts
+  31 at every time base; only 31 at 1 h is "Dauerhaft" (`"permanent"`). The reader turned, say, 31 × 1 s into
+  `"31s"`, which the validator rejected because it capped the factor at 30 for every base, so the whole slot dropped
+  out of the simple schedule with only a debug log line. `"31s"`, `"155s"` or `"31min"` now read back, validate and
+  are written as that pair; at 1 h a timed value still stops at 30.
+- **A time pair outside the factor range no longer drops its slot.** A pair with no encoding at all, such as
+  37 × 1 s written to the paramset directly, now reads as `None` with a warning naming the time base and factor; the
+  slot stays, and a write-back leaves the device's pair untouched.
+
 # Version 2026.12.9 (2026-12-16)
 
 ## What's Changed

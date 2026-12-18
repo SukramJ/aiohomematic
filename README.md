@@ -177,7 +177,7 @@ For a more complete example (multiple interfaces, event subscriptions, `.env` lo
 
 Running outdated firmware or untested backends (CCU2) is at your own risk.
 
-**OpenCCU Lite:** [OpenCCU Lite](https://github.com/hobbyquaker/openccu-lite) (a CCU platform without ReGaHSS) is **not supported by aiohomematic**. Use it with the [OpenCCU Loom](https://github.com/SukramJ/openccu-loom) backend and [openccu-loom-client](https://github.com/SukramJ/openccu-loom-client) in Homematic(IP) Local instead.
+**OpenCCU Lite:** [OpenCCU Lite](https://openccu-lite.de) (a CCU platform without ReGaHSS) is **not supported by aiohomematic**. Use it with the [OpenCCU Loom](https://github.com/SukramJ/openccu-loom) backend and [openccu-loom-client](https://github.com/SukramJ/openccu-loom-client) in Homematic(IP) Local instead.
 
 **Recommendation:** keep your CCU firmware up to date. Outdated versions may lack bug fixes, security patches, and compatibility improvements that this library relies on.
 

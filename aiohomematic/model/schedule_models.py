@@ -36,6 +36,7 @@ entry = SimpleScheduleEntry(
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import logging
 import re
 from typing import Annotated, Any, Final, Literal, cast
 
@@ -57,6 +58,8 @@ from aiohomematic.const import (
 
 # Schedule domains for domain-specific validation
 # Maps to DataPointCategory values that support schedules
+_LOGGER: Final = logging.getLogger(__name__)
+
 SCHEDULE_DOMAINS: Final[frozenset[DataPointCategory]] = frozenset(
     {
         DataPointCategory.SWITCH,
@@ -198,10 +201,13 @@ _TIME_PATTERN: Final = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 _DURATION_PATTERN: Final = re.compile(r"^(\d+)\s*(ms|s|min|h)$")
 
 # Largest DURATION_FACTOR / RAMP_TIME_FACTOR that denotes a timed duration.
-# Factor 31 is spoken for: with TimeBase.HOUR_1 it is the CCU's "Dauerhaft"
-# (see PERMANENT_DURATION), so the encoder keeps a timed value at factor <= 30
-# by selecting the appropriate TimeBase.
-_MAX_DURATION_FACTOR: Final[int] = 30
+# The field holds 0..31 at every TimeBase: the paramset descriptions declare
+# MAX 31, and the CCU's weekly-program editor clamps its factor input to that
+# MAX at every base (HmIPWeeklyProgram.js, checkWPMinMaxValue). Only
+# (HOUR_1, 31) is spoken for: the editor's duration field reads and writes it
+# as "Dauerhaft" (see PERMANENT_DURATION), so a timed value at HOUR_1 stays at
+# factor <= 30.
+_MAX_DURATION_FACTOR: Final[int] = 31
 
 # Reserved duration / ramp_time value for a switch point that does not expire.
 # The CCU's weekly-program editor offers "Dauerhaft" as the alternative to
@@ -214,9 +220,15 @@ PERMANENT_DURATION: Final = "permanent"
 _PERMANENT_TIME_BASE: Final = TimeBase.HOUR_1
 _PERMANENT_FACTOR: Final = 31
 
+
+def _max_timed_factor(*, base: TimeBase) -> int:
+    """Return the largest factor that is a timed duration at the given base."""
+    return _PERMANENT_FACTOR - 1 if base == _PERMANENT_TIME_BASE else _MAX_DURATION_FACTOR
+
+
 # TimeBase ordered by ascending granularity, with each base expressed in
 # 100ms units. Used by the encoder when promoting to a larger base because the
-# natural base would overflow factor=30.
+# natural base would overflow the factor range.
 _TIME_BASE_IN_100MS: Final[tuple[tuple[TimeBase, int], ...]] = (
     (TimeBase.MS_100, 1),  # 100ms
     (TimeBase.SEC_1, 10),  # 1s = 10 * 100ms
@@ -231,7 +243,7 @@ _TIME_BASE_IN_100MS: Final[tuple[tuple[TimeBase, int], ...]] = (
 # Index of the "natural" TimeBase for each duration suffix in
 # `_TIME_BASE_IN_100MS`. The encoder starts the search at this index so a
 # duration like "5min" yields (MIN_1, 5) instead of being needlessly promoted
-# to a finer-grained base with factor=30.
+# to a finer-grained base with a larger factor.
 _NATURAL_BASE_INDEX: Final[Mapping[str, int]] = {
     "ms": 0,  # MS_100
     "s": 1,  # SEC_1
@@ -502,8 +514,8 @@ class SimpleScheduleEntry(_JsonSerializableMixin, BaseModel):
         Validate duration format like '10s', '5min', '1h'.
 
         Also verifies that the value is encodable as ``(TimeBase, factor)`` with
-        ``factor <= 30``. Values that need a factor above 30 for every base
-        (e.g., "31h") are rejected here rather than silently clamped on the
+        ``factor <= 31`` (``<= 30`` at HOUR_1). Values that fit no base
+        (e.g., "31h", "301s") are rejected here rather than silently clamped on the
         device. ``"permanent"`` (case-insensitive) is the CCU's "Dauerhaft" and
         is normalised to lower case; ``None`` means no duration.
         """
@@ -722,10 +734,11 @@ def convert_duration_to_base_factor(*, duration_str: str) -> tuple[TimeBase, int
     """
     Convert human-readable duration to TimeBase enum and factor.
 
-    Picks the smallest TimeBase where ``factor <= 30`` and the value divides
-    evenly. The reserved word ``"permanent"`` maps to the CCU's (HOUR_1, 31),
-    so a timed value stays at ``factor <= 30``; values that don't fit within a
-    base unit are promoted to the next-larger base.
+    Picks the smallest TimeBase where the value divides evenly and the factor
+    is at most 31 (at most 30 at HOUR_1). The reserved word ``"permanent"``
+    maps to the CCU's (HOUR_1, 31), which is why a timed value at HOUR_1 stops
+    at 30; values that don't fit within a base unit are promoted to the
+    next-larger base.
 
     Args:
         duration_str: Duration like "10s", "5min", "1h", "500ms", "45s", "40min"
@@ -771,7 +784,7 @@ def convert_duration_to_base_factor(*, duration_str: str) -> tuple[TimeBase, int
     for base, base_in_100ms in _TIME_BASE_IN_100MS[start_index:]:
         if total_100ms % base_in_100ms != 0:
             continue
-        if (factor := total_100ms // base_in_100ms) <= _MAX_DURATION_FACTOR:
+        if (factor := total_100ms // base_in_100ms) <= _max_timed_factor(base=base):
             return base, factor
 
     raise ValueError(
@@ -881,7 +894,14 @@ def convert_str_to_astro(*, astro_str: str) -> AstroType:
 
 
 def _decode_time_pair(*, base_raw: object, factor_raw: object) -> str | None:
-    """Return the duration string for a raw (TimeBase, factor) pair, or None if unset."""
+    """
+    Return the duration string for a raw (TimeBase, factor) pair, or None if unset.
+
+    A pair beyond the field's range that has no encoding at all, such as
+    (SEC_1, 37), reads as None: the slot stays in the schedule and a write-back
+    leaves the device's value untouched. Returning the timed string instead made
+    the entry fail validation and dropped the whole slot.
+    """
     if base_raw is None or not isinstance(factor_raw, (int, float)):
         return None
     if isinstance(base_raw, int):
@@ -892,7 +912,13 @@ def _decode_time_pair(*, base_raw: object, factor_raw: object) -> str | None:
         base = TimeBase.MS_100
     if base == _PERMANENT_TIME_BASE and int(factor_raw) == _PERMANENT_FACTOR:
         return PERMANENT_DURATION
-    return convert_base_factor_to_duration(base=base, factor=int(factor_raw))
+    duration = convert_base_factor_to_duration(base=base, factor=int(factor_raw))
+    try:
+        convert_duration_to_base_factor(duration_str=duration)
+    except ValueError:
+        _LOGGER.warning(i18n.tr(key="log.model.schedule.unencodable_time_pair", base=base.name, factor=int(factor_raw)))
+        return None
+    return duration
 
 
 def _extract_ramp_time(*, group_data: dict[ScheduleField, object]) -> str | None:

@@ -33,7 +33,7 @@ the following is a reason to open the issue anyway:
 - ❌ an offer to answer follow-up questions or to extract individual values on request
 - ❌ "the issue is fully reproducible, here are the steps"
 
-None of these replaces the raw data, and none of them is wanted in its place either — see
+None of these replaces the raw data, and none of them is wanted next to it either — see
 [What a bug report should contain instead](#what-a-bug-report-should-contain-instead). A report
 that argues why the data is not needed costs the maintainers more time than no report at all,
 because the argument has to be read and refuted before the missing data can be requested.
@@ -57,22 +57,33 @@ you already wrote the report — it is not an exception. Those are the cases the
 
 ### What a bug report should contain instead
 
-We are not asking for a _better_ analysis — we do not want an analysis at all. The maintainers
-run their own grounded analysis on the raw data, and reading a generated one first costs time
-without adding information. A useful report is short:
+We are not asking for a _better_ analysis — we do not want an analysis at all. Analyses by AI
+tools and agents — root-cause analyses, diagnoses, timelines, derivations from the source code,
+proposed fixes — are **not read and not used**, also when the raw data is attached and also not
+as a starting point. The maintainers make their own decisions, based on the raw data alone. A
+useful report is short:
 
 1. **The two files.** Diagnostics `.json` and the unfiltered debug log, attached as files.
 2. **A short description in the reporter's own words.** What happened, when it happens, what was
-   expected, what was already tried — a few sentences per question, as the form asks.
+   expected, what was already tried — observations, not conclusions; a few sentences per
+   question, as the form asks.
 3. **The remaining form fields, filled in accurately.** Versions, installation type, backend,
    interfaces. These are used for reproduction and are not optional detail.
 4. **Screenshots**, where the issue is visible in the UI.
 
 Anything beyond that — a diagnosis, a proposed patch, a walk through the source code, a
-reconstruction of what the log means — is not wanted in the report. If the reporter has a
-hypothesis, one or two sentences are enough; it does not need to be argued or evidenced. Length
-is not a sign of quality here: a long generated report reads as thorough while carrying less
-usable information than the two attached files would.
+reconstruction of what the log means — does not belong in the report. If the reporter has a
+hypothesis of their own, one or two sentences in their own words are enough; a tool's hypothesis
+is not wanted. Length is not a sign of quality here: a long generated report reads as thorough
+while carrying less usable information than the two attached files would.
+
+Using AI to translate the reporter's own description, or to improve its grammar, is fine.
+
+### When a maintainer asks for an analysis
+
+The only exception: when a maintainer explicitly asks in an existing issue for an analysis by an
+AI tool, post it there as a comment, labelled as AI-generated (see rule 4). An analysis a
+maintainer commissions is part of their own work and is used accordingly.
 
 ### "The reporter does not want to publish the data"
 
@@ -98,6 +109,8 @@ checklist labels — or leaving a required box unchecked — is treated as a byp
 intent, and so is filling the form with a note that explains why a mandatory item was skipped.
 
 Issues that bypass the form are labelled `invalid-template` and closed without assessment.
+
+Agents find a short version of these rules in [AGENTS.md](AGENTS.md).
 
 ## Scope
 
@@ -135,28 +148,32 @@ Pull requests that appear to be unreviewed AI output will be closed.
 
 - Do not let tools post unreviewed content. Everything you post, you have read and stand behind.
 - Keep responses concise and written by yourself.
-- If you want to include AI output as context (e.g. an analysis or suggestion), put it in a
-  quoted block and clearly label it as AI-generated:
+- If you include AI output (for example a translation, or a suggestion in a discussion or review
+  thread), put it in a quoted block and clearly label it as AI-generated:
 
-  > **AI-generated analysis (Claude):**
+  > **AI-generated (Claude):**
   > ...
 
-  This covers discussions and review threads. It is **not** a way to put an analysis into a bug
-  report: there, the raw data and a short description in your own words are what we need, and a
-  labelled AI analysis is still an AI analysis.
+  This is **not** a way to put an analysis into a bug report: there, the raw data and a short
+  description in your own words are what we need, and a labelled AI analysis is still an AI
+  analysis. The one exception is an analysis a maintainer explicitly asks for — see
+  [When a maintainer asks for an analysis](#when-a-maintainer-asks-for-an-analysis).
 
 - Maintainers may hide comments that appear to be unreviewed AI output.
 
 ### 5. Bug reports: raw data, not AI conclusions
 
-When reporting a bug, attach the **raw artifacts** — integration diagnostics (`.json`) and a debug
-log — not a summary or diagnosis generated by an AI tool. We run our own grounded analysis on the
-raw data; a pasted AI interpretation without the underlying files is usually wrong and cannot be
-acted on. Using AI to help your own debugging is fine, but the issue must contain the actual data.
+When reporting a bug, attach the **raw artifacts** — integration diagnostics (`.json`) and the
+unfiltered debug log — and describe what you observed in your own words. Analyses, diagnoses and
+proposed fixes generated by an AI tool are not read and not used, also when the raw data is
+attached; the maintainers decide on the raw data alone. Using AI to help your own debugging is
+fine, but the issue must contain the actual data and your observations, not the tool's
+conclusions.
 
 This is a precondition, not a preference: see
 [STOP — hard precondition for bug reports](#stop--hard-precondition-for-bug-reports) above for
-what counts as attached, and why the usual substitutes do not.
+what counts as attached, what a report should contain, and why the usual substitutes do not
+count.
 
 ### 6. Non-native English speakers
 

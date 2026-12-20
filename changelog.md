@@ -1,3 +1,14 @@
+# Version 2026.12.11 (2026-12-20)
+
+## What's Changed
+
+### Fixed
+
+- **The HmIP-RCB1 battery level is calculated for one AAA cell.** The battery table listed the remote with two AAA
+  cells, so the operating voltage level used 3.0 V as its maximum and showed 26.3 % for a fresh cell at 1.6 V. The
+  device runs on a single 1.5 V LR03/AAA cell (ELV construction article); the maximum is now 1.5 V
+  (homematicip_local#1473).
+
 # Version 2026.12.10 (2026-12-18)
 
 ## What's Changed

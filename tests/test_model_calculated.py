@@ -377,6 +377,22 @@ class TestOperatingVoltageLevel:
 
         assert ovl.value is None
 
+    def test_value_single_aaa_cell_hmip_rcb1(self) -> None:
+        """Test HmIP-RCB1 uses one AAA cell (1.5V max), not two (homematicip_local#1473)."""
+        ch = FakeChannel(model="HmIP-RCB1")
+        ch.add_fake(FakeGenericDP(parameter=Parameter.OPERATING_VOLTAGE, paramset_key=ParamsetKey.VALUES, value=1.4))
+        ch.add_fake(
+            FakeGenericDP(parameter=Parameter.LOW_BAT_LIMIT, paramset_key=ParamsetKey.MASTER, value=1.1, default=1.1)
+        )
+
+        ovl = OperatingVoltageLevel(channel=ch)  # type: ignore[arg-type]
+
+        # (1.4 - 1.1) / (1.5 - 1.1) * 100 = 75.0%; with two cells it would be 15.8%
+        assert ovl.value == 75.0
+        info = ovl.additional_information
+        assert info["Battery Qty"] == 1
+        assert info["Voltage max"] == "1.5V"
+
 
 class TestOperatingVoltageLevelCalculations:
     """Tests for calculate_operating_voltage_level function."""

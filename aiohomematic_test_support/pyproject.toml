@@ -10,7 +10,7 @@ name = "aiohomematic-test-support"
 dynamic = ["version"]
 description = "Support-only package for AioHomematic (tests/dev). Not part of production builds."
 authors     = [
-    {name = "SukramJ", email = "sukramj@icloud.com"},
+    {name = "SukramJ", email = "me@sukramj.dev"},
     {name = "Daniel Perna", email = "danielperna84@gmail.com"},
 ]
 classifiers = [

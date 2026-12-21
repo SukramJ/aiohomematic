@@ -9,7 +9,7 @@ license     = {text = "MIT License"}
 description = "Async Python library for Homematic(IP) devices via OpenCCU, CCU3, CUxD and CCU-Jack."
 readme      = "README.md"
 authors     = [
-    {name = "SukramJ", email = "sukramj@icloud.com"},
+    {name = "SukramJ", email = "me@sukramj.dev"},
     {name = "Daniel Perna", email = "danielperna84@gmail.com"},
 ]
 keywords    = ["home", "automation", "homematic", "openccu"]

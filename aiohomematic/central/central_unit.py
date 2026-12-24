@@ -283,6 +283,7 @@ class CentralUnit(
             task_scheduler=self.looper,
             hub_data_fetcher=self._hub_coordinator,
             state_machine=self._central_state_machine,
+            incident_recorder=self._cache_coordinator.incident_store,
         )
 
         # -- 9. Observability --

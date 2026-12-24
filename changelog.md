@@ -1,4 +1,4 @@
-# Version 2026.12.12 (unreleased)
+# Version 2026.12.12 (2026-12-24)
 
 ## What's Changed
 
@@ -8,6 +8,8 @@
   JSON-RPC client tripped, the recovery coordinator tracked the backend URL as if it were an interface. No client
   exists for it, so every recovery failed and the heartbeat repeated it for good although all interfaces were
   connected again. Only configured interfaces and existing clients are recovered now.
+- **No more "Data refresh failed" error for the backend URL.** When the same circuit breaker closed again, the recovery
+  coordinator tried to refresh the data of the backend URL and logged the failure as an error with a traceback.
 - **An interface restored by the heartbeat announces its connection again.** After the regular retries were used up,
   the successful heartbeat recovery did not publish `connection_state=(interface_id, True)`, so the connection
   problem reported at the start of the outage stayed visible until a reload.

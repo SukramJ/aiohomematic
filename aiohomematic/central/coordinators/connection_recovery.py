@@ -675,6 +675,10 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
 
         # Only act on recovery: HALF_OPEN → CLOSED
         if event.old_state == CircuitState.HALF_OPEN and event.new_state == CircuitState.CLOSED:
+            # The shared JSON-RPC client reports the backend URL, which has no interface data to refresh.
+            if not self._is_known_interface(interface_id=event.interface_id):
+                return
+
             _LOGGER.info(  # i18n-log: ignore
                 "CONNECTION_RECOVERY: Circuit breaker recovered for %s, triggering data refresh",
                 event.interface_id,

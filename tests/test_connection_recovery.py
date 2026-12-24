@@ -32,6 +32,7 @@ from aiohomematic.central.events import (
 from aiohomematic.central.state_machine import CentralStateMachine
 from aiohomematic.client import CircuitState
 from aiohomematic.const import CentralState, FailureReason, Interface, RecoveryStage
+from aiohomematic.exceptions import AioHomematicException
 
 # pylint: disable=protected-access
 
@@ -283,6 +284,39 @@ class TestConnectionRecoveryCoordinatorEventHandlers:
     """Tests for ConnectionRecoveryCoordinator event handlers."""
 
     @pytest.mark.asyncio
+    async def test_on_circuit_breaker_state_changed_ignores_unknown_interface(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        Regression: a closed JSON-RPC circuit breaker must not refresh data for the backend URL.
+
+        No client exists for the URL. As in the real client coordinator, get_client raises for it, so a
+        refresh would be logged as an error with a traceback.
+        """
+        coordinator, _, _ = self._create_coordinator()
+        url = "http://127.0.0.1/api/homematic.cgi"
+        coordinator._client_provider.has_client.return_value = False
+        coordinator._client_provider.get_client.side_effect = AioHomematicException(f"No client for {url}")
+        coordinator._config_provider.config.enabled_interface_configs = frozenset()
+
+        coordinator._on_circuit_breaker_state_changed(
+            event=CircuitBreakerStateChangedEvent(
+                timestamp=datetime.now(),
+                interface_id=url,
+                old_state=CircuitState.HALF_OPEN,
+                new_state=CircuitState.CLOSED,
+                failure_count=0,
+                success_count=1,
+                last_failure_time=None,
+            )
+        )
+        await asyncio.sleep(0.05)
+
+        assert "Data refresh failed" not in caplog.text
+        coordinator._client_provider.get_client.assert_not_called()
+        coordinator.stop()
+
+    @pytest.mark.asyncio
     async def test_on_circuit_breaker_state_changed_triggers_refresh(self) -> None:
         """Test circuit breaker recovery triggers data refresh."""
         coordinator, _event_bus, _ = self._create_coordinator()
@@ -335,8 +369,33 @@ class TestConnectionRecoveryCoordinatorEventHandlers:
         coordinator.stop()
 
     @pytest.mark.asyncio
-    async def test_on_circuit_breaker_tripped_recovers_configured_interface_without_client(self) -> None:
-        """Test a configured interface whose client was never created is still recovered."""
+    async def test_on_circuit_breaker_tripped_starts_recovery(self) -> None:
+        """Test _on_circuit_breaker_tripped starts recovery."""
+        coordinator, _, _ = self._create_coordinator()
+
+        event = CircuitBreakerTrippedEvent(
+            timestamp=datetime.now(),
+            interface_id="test-interface",
+            failure_count=5,
+            last_failure_reason="Connection refused",
+            cooldown_seconds=30.0,
+        )
+
+        coordinator._on_circuit_breaker_tripped(event=event)
+
+        await asyncio.sleep(0.05)
+
+        assert "test-interface" in coordinator._active_recoveries
+        coordinator.stop()
+
+    @pytest.mark.asyncio
+    async def test_on_circuit_breaker_tripped_starts_recovery_for_configured_interface_without_client(self) -> None:
+        """
+        Test a recovery is started for a configured interface whose client was never created.
+
+        This covers only the start, not whether the interface is recovered in the end: the real
+        get_client raises if no client exists, while the mocked one returns a client.
+        """
         coordinator, _, _ = self._create_coordinator()
         coordinator._client_provider.has_client.return_value = False
         interface_config = MagicMock()
@@ -355,26 +414,6 @@ class TestConnectionRecoveryCoordinatorEventHandlers:
         await asyncio.sleep(0.05)
 
         assert coordinator.get_recovery_state(interface_id="test-interface") is not None
-        coordinator.stop()
-
-    @pytest.mark.asyncio
-    async def test_on_circuit_breaker_tripped_starts_recovery(self) -> None:
-        """Test _on_circuit_breaker_tripped starts recovery."""
-        coordinator, _, _ = self._create_coordinator()
-
-        event = CircuitBreakerTrippedEvent(
-            timestamp=datetime.now(),
-            interface_id="test-interface",
-            failure_count=5,
-            last_failure_reason="Connection refused",
-            cooldown_seconds=30.0,
-        )
-
-        coordinator._on_circuit_breaker_tripped(event=event)
-
-        await asyncio.sleep(0.05)
-
-        assert "test-interface" in coordinator._active_recoveries
         coordinator.stop()
 
     @pytest.mark.asyncio

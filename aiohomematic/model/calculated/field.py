@@ -139,7 +139,7 @@ class CalculatedDataPointField[DataPointT: GenericDataPointProtocolAny]:
                 dpt=self._data_point_type,
             )
             instance._data_points[key] = dp
-            return cast(DataPointT, dp)
+            return dp
 
         # No data point found - resolve DpDummy for primary parameter
         dp = instance._resolve_data_point(parameter=self._parameter, paramset_key=self._paramset_key)

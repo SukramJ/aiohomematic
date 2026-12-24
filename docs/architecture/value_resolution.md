@@ -75,6 +75,8 @@ send_value()
 
 **Burst handling:** Rapid successive sends (e.g., dimmer slider drag) increment `_optimistic_pending_sends`. Only the first send captures `_optimistic_previous_value`. Each CCU confirmation event decrements the counter; only the final confirmation clears optimistic state.
 
+**Outdated reports:** After a command, the CCU can report the previous value once more before it reports the new one (recorded for the group channels of HmIP-DRG-DALI). A data point with `ignore_outdated_reports()` set — `LEVEL` of HmIP dimmers — does not take such a report as confirmation: if the reported value is the one before the command or a target replaced in the meantime, the optimistic value stays. It ends with the confirmation, with any other reported value or with the rollback timer, which then restores the value reported last.
+
 ---
 
 ## Tier 2: Unconfirmed Value

@@ -11,7 +11,7 @@ from enum import StrEnum, unique
 import math
 from typing import ClassVar, Final, TypedDict, Unpack, override
 
-from aiohomematic.const import DataPointCategory, DataPointUsage, DeviceProfile, Field, Parameter
+from aiohomematic.const import DataPointCategory, DataPointUsage, DeviceProfile, Field, Parameter, ProductGroup
 from aiohomematic.interfaces.custom import LightDataPointProtocol
 from aiohomematic.model.combined.field import CombinedHsColorField, CombinedTimerField
 from aiohomematic.model.custom.capabilities.light import LightCapabilities
@@ -478,6 +478,19 @@ class CustomDpDimmer(StateChangeTimerMixin, BrightnessMixin, CustomDataPoint, Li
             brightness=isinstance(self._dp_level, DpFloat),
             transition=self._dp_ramp_time.is_valid,
         )
+
+    @override
+    def _post_init(self) -> None:
+        """Post action after initialisation of the data point fields."""
+        super()._post_init()
+
+        # The previous LEVEL can be reported once more right after a command, recorded for
+        # HmIP-DRG-DALI. Taking it over flipped the state back and dropped
+        # a turn_off sent before the confirmation. RF dimmers are covered by _effective_level.
+        if self._device.product_group in (ProductGroup.HMIP, ProductGroup.HMIPW) and isinstance(
+            self._dp_level, DpFloat
+        ):
+            self._dp_level.ignore_outdated_reports()
 
 
 class CustomDpColorDimmer(CustomDpDimmer):

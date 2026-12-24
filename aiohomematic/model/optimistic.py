@@ -20,6 +20,7 @@ class OptimisticValueTracker[ParameterT]:
     """Track optimistic value state with rollback support."""
 
     __slots__ = (
+        "_outdated_values",
         "_pending_sends",
         "_previous_value",
         "_sent_at",
@@ -34,6 +35,8 @@ class OptimisticValueTracker[ParameterT]:
         self._timeout_handle: asyncio.TimerHandle | None = None
         self._sent_at: float | None = None
         self._pending_sends: int = 0
+        # Values the backend may still report although a newer one was sent.
+        self._outdated_values: tuple[ParameterT | None, ...] = ()
 
     @property
     def age(self) -> float | None:
@@ -46,6 +49,11 @@ class OptimisticValueTracker[ParameterT]:
     def is_active(self) -> bool:
         """Return True if an optimistic value is pending confirmation."""
         return self._value is not None
+
+    @property
+    def outdated_values(self) -> tuple[ParameterT | None, ...]:
+        """Return the value before the first unconfirmed send and the targets replaced since then."""
+        return self._outdated_values
 
     @property
     def pending_sends(self) -> int:
@@ -75,8 +83,11 @@ class OptimisticValueTracker[ParameterT]:
             current_value: The current confirmed value (captured as rollback target on first send).
 
         """
-        if self._pending_sends == 0:
+        if self._pending_sends == 0 and not self.is_active:
             self._previous_value = current_value
+            self._outdated_values = (current_value,)
+        else:
+            self._outdated_values = (*self._outdated_values, self._value)
         self._pending_sends += 1
         self._value = value
         self._sent_at = time.monotonic()
@@ -91,6 +102,7 @@ class OptimisticValueTracker[ParameterT]:
         """Clear all optimistic state (after confirmation or correction)."""
         self._value = None
         self._previous_value = None
+        self._outdated_values = ()
         self._sent_at = None
         self.cancel_timer()
 
@@ -102,6 +114,14 @@ class OptimisticValueTracker[ParameterT]:
         """
         self._pending_sends = max(0, self._pending_sends - 1)
         return self._pending_sends == 0
+
+    def keep(self, *, reported_value: ParameterT) -> None:
+        """
+        Keep the optimistic value although the backend reported an outdated one.
+
+        The reported value is the state of the device, so a rollback restores it.
+        """
+        self._previous_value = reported_value
 
     def rollback(self) -> tuple[ParameterT | None, ParameterT | None]:
         """
@@ -120,6 +140,7 @@ class OptimisticValueTracker[ParameterT]:
         self._pending_sends = 0
         self.cancel_timer()
         self._previous_value = None
+        self._outdated_values = ()
 
         return rolled_back_value, restored_value
 

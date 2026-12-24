@@ -26,6 +26,10 @@
   "Missing client" before its first stage, and the interface was tracked as recovering for good.
 - **Lost and restored connections are recorded as incidents.** The recovery coordinator never received the incident
   store, so the diagnostics did not contain them.
+- **HmIP dimmers no longer flip back right after a command, and a quick turn-off is no longer lost.** An HmIP-DRG-DALI
+  reports the previous level of a group channel once more before the new one. The light showed the old state until the
+  confirmation, and a `turn_off` in that window was dropped as "no state change". The sent level now stays until it is
+  confirmed, another level is reported or the 30 s rollback timer fires.
 
 # Version 2026.12.11 (2026-12-20)
 

@@ -32,7 +32,7 @@ class GenericDataPoint[ParameterT: ParamType, InputParameterT: ParamType](
 ):
     """Base class for generic data point."""
 
-    __slots__ = ("_cached_usage",)
+    __slots__ = ("_cached_usage", "_ignores_outdated_reports")
 
     _retryable: bool = True
     _validate_state_change: bool = True
@@ -53,6 +53,7 @@ class GenericDataPoint[ParameterT: ParamType, InputParameterT: ParamType](
             parameter=parameter,
             parameter_data=parameter_data,
         )
+        self._ignores_outdated_reports: bool = False
 
     @staticmethod
     def _values_mismatch(*, optimistic: Any, actual: Any) -> bool:
@@ -74,25 +75,12 @@ class GenericDataPoint[ParameterT: ParamType, InputParameterT: ParamType](
         """Handle event for which this data_point has subscribed."""
         # PHASE 3: CCU CONFIRMATION - Handle optimistic value confirmation
         if self._optimistic.is_active and self._optimistic.confirm_one():
-            # Final confirmation — evaluate mismatch and clear state
-
-            # Check for value mismatch (round floats to 2 decimals to avoid
-            # false positives from CCU rounding, e.g. 0.3803… vs 0.38).
-            # Mismatch is logged at DEBUG only — no rollback event, because the
-            # CCU value is authoritative and silently accepted (not a real rollback).
-            if self._values_mismatch(optimistic=self._optimistic.value, actual=value):
-                _LOGGER.debug(
-                    i18n.tr(
-                        key="log.model.data_point.optimistic_mismatch",
-                        full_name=self.full_name,
-                        expected=self._optimistic.value,
-                        actual=value,
-                        age=self._optimistic.age or 0.0,
-                    )
-                )
-
-            # Clear optimistic state (either confirmed or corrected)
-            self._optimistic.clear()
+            if self._is_outdated_report(value=value):
+                # Not a confirmation: the target stays until it is confirmed, another
+                # value is reported or the rollback timer fires.
+                self._optimistic.keep(reported_value=value)
+            else:
+                self._finish_optimistic_value(value=value)
 
         self._device.client.last_value_send_tracker.remove_last_value_send(
             dpk=self.dpk,
@@ -121,6 +109,14 @@ class GenericDataPoint[ParameterT: ParamType, InputParameterT: ParamType](
                     device_names=(self._device.name,),
                 )
             )
+
+    def ignore_outdated_reports(self) -> None:
+        """
+        Keep a sent value when the backend reports an outdated one before confirming it.
+
+        For devices whose previous value is reported once more right after a command.
+        """
+        self._ignores_outdated_reports = True
 
     def is_state_change(self, *, value: ParameterT | None) -> bool:
         """
@@ -229,6 +225,26 @@ class GenericDataPoint[ParameterT: ParamType, InputParameterT: ParamType](
             self.rollback_optimistic_value(reason="send_error", error=str(err))
             raise
 
+    def _finish_optimistic_value(self, *, value: Any) -> None:
+        """Clear the optimistic value after its final confirmation or correction."""
+        # Check for value mismatch (round floats to 2 decimals to avoid
+        # false positives from CCU rounding, e.g. 0.3803… vs 0.38).
+        # Mismatch is logged at DEBUG only — no rollback event, because the
+        # CCU value is authoritative and silently accepted (not a real rollback).
+        if self._values_mismatch(optimistic=self._optimistic.value, actual=value):
+            _LOGGER.debug(
+                i18n.tr(
+                    key="log.model.data_point.optimistic_mismatch",
+                    full_name=self.full_name,
+                    expected=self._optimistic.value,
+                    actual=value,
+                    age=self._optimistic.age or 0.0,
+                )
+            )
+
+        # Clear optimistic state (either confirmed or corrected)
+        self._optimistic.clear()
+
     def _get_data_point_name(self) -> DataPointNameData:
         """Create the name for the data_point."""
         return get_data_point_name_data(
@@ -256,6 +272,17 @@ class GenericDataPoint[ParameterT: ParamType, InputParameterT: ParamType](
             DataPointUsage.NO_CREATE
             if (self._device.has_custom_data_point_definition and not self._device.allow_undefined_generic_data_points)
             else DataPointUsage.DATA_POINT
+        )
+
+    def _is_outdated_report(self, *, value: Any) -> bool:
+        """Return if the reported value is the one before the command or a replaced target."""
+        return (
+            self._ignores_outdated_reports
+            and self._values_mismatch(optimistic=self._optimistic.value, actual=value)
+            and any(
+                not self._values_mismatch(optimistic=outdated_value, actual=value)
+                for outdated_value in self._optimistic.outdated_values
+            )
         )
 
     def _prepare_value_for_sending(self, *, value: InputParameterT, do_validate: bool = True) -> ParameterT:

@@ -388,6 +388,22 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
             return False
         return True
 
+    async def _complete_recovery(self, *, interface_id: str, state: InterfaceRecoveryState) -> None:
+        """Record a successful recovery, reset its state and announce the restored connection."""
+        state.record_success()
+        # Record incident before reset (preserves recovery metrics)
+        self._record_connection_restored_incident(interface_id=interface_id, state=state)
+        await self._emit_recovery_completed(interface_id=interface_id, state=state)
+        state.reset()
+        # Emit connection_state event to notify integration of connection restored
+        # This clears the repair notification created when recovery started
+        await self._event_bus.publish(
+            event=SystemStatusChangedEvent(
+                timestamp=datetime.now(),
+                connection_state=(interface_id, True),
+            )
+        )
+
     async def _emit_recovery_attempt(
         self,
         *,
@@ -608,6 +624,13 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
                     )
                 )
 
+    def _is_known_interface(self, *, interface_id: str) -> bool:
+        """Return True if a client or an interface configuration exists for the interface_id."""
+        return self._client_provider.has_client(interface_id=interface_id) or any(
+            interface_config.interface_id == interface_id
+            for interface_config in self._config_provider.config.enabled_interface_configs
+        )
+
     def _on_central_state_changed(self, *, event: CentralStateChangedEvent) -> None:
         """
         Handle central state changed event.
@@ -679,6 +702,11 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
             interface_id,
             event.failure_count,
         )
+
+        # The breaker of the shared JSON-RPC client reports the backend URL instead of an interface.
+        # There is nothing to reconnect for it: the breaker closes by itself once requests succeed.
+        if not self._is_known_interface(interface_id=interface_id):
+            return
 
         # Circuit breaker trip indicates connection issues - start recovery if not already
         if interface_id not in self._active_recoveries:
@@ -884,6 +912,10 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
         finally:
             for iid in interface_ids:
                 self._active_recoveries.discard(iid)
+
+        for iid, result in zip(interface_ids, results, strict=True):
+            if result is True and (state := self._recovery_states.get(iid)) is not None:
+                await self._complete_recovery(interface_id=iid, state=state)
 
         if success_count == len(interface_ids):
             self._in_failed_state = False
@@ -1223,19 +1255,7 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
                 success = await self._execute_recovery_stages(interface_id=interface_id)
 
             if success:
-                state.record_success()
-                # Record incident before reset (preserves recovery metrics)
-                self._record_connection_restored_incident(interface_id=interface_id, state=state)
-                await self._emit_recovery_completed(interface_id=interface_id, state=state)
-                state.reset()
-                # Emit connection_state event to notify integration of connection restored
-                # This clears the repair notification created when recovery started
-                await self._event_bus.publish(
-                    event=SystemStatusChangedEvent(
-                        timestamp=datetime.now(),
-                        connection_state=(interface_id, True),
-                    )
-                )
+                await self._complete_recovery(interface_id=interface_id, state=state)
                 # Remove from active recoveries BEFORE checking transition state
                 # This ensures _transition_after_recovery() sees correct active_recoveries count
                 self._active_recoveries.discard(interface_id)

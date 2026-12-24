@@ -306,6 +306,58 @@ class TestConnectionRecoveryCoordinatorEventHandlers:
         coordinator.stop()
 
     @pytest.mark.asyncio
+    async def test_on_circuit_breaker_tripped_ignores_unknown_interface(self) -> None:
+        """
+        Regression: a tripped JSON-RPC circuit breaker must not start an interface recovery.
+
+        The breaker of the shared JSON-RPC client reports the backend URL as interface_id. No client or
+        interface config exists for it, so a recovery could never succeed and the heartbeat would retry
+        it forever, keeping the central DEGRADED although every interface is connected.
+        """
+        coordinator, _, _ = self._create_coordinator()
+        coordinator._client_provider.has_client.return_value = False
+        coordinator._config_provider.config.enabled_interface_configs = frozenset()
+        url = "http://127.0.0.1/api/homematic.cgi"
+
+        coordinator._on_circuit_breaker_tripped(
+            event=CircuitBreakerTrippedEvent(
+                timestamp=datetime.now(),
+                interface_id=url,
+                failure_count=5,
+                last_failure_reason="Connection refused",
+                cooldown_seconds=30.0,
+            )
+        )
+        await asyncio.sleep(0.05)
+
+        assert coordinator.get_recovery_state(interface_id=url) is None
+        assert url not in coordinator._active_recoveries
+        coordinator.stop()
+
+    @pytest.mark.asyncio
+    async def test_on_circuit_breaker_tripped_recovers_configured_interface_without_client(self) -> None:
+        """Test a configured interface whose client was never created is still recovered."""
+        coordinator, _, _ = self._create_coordinator()
+        coordinator._client_provider.has_client.return_value = False
+        interface_config = MagicMock()
+        interface_config.interface_id = "test-interface"
+        coordinator._config_provider.config.enabled_interface_configs = frozenset({interface_config})
+
+        coordinator._on_circuit_breaker_tripped(
+            event=CircuitBreakerTrippedEvent(
+                timestamp=datetime.now(),
+                interface_id="test-interface",
+                failure_count=5,
+                last_failure_reason="Connection refused",
+                cooldown_seconds=30.0,
+            )
+        )
+        await asyncio.sleep(0.05)
+
+        assert coordinator.get_recovery_state(interface_id="test-interface") is not None
+        coordinator.stop()
+
+    @pytest.mark.asyncio
     async def test_on_circuit_breaker_tripped_starts_recovery(self) -> None:
         """Test _on_circuit_breaker_tripped starts recovery."""
         coordinator, _, _ = self._create_coordinator()
@@ -1620,6 +1672,39 @@ class TestConnectionRecoveryCoordinatorRecoverAll:
 
         assert coordinator._in_failed_state is False
         state_machine.transition_to.assert_called()
+        coordinator.stop()
+
+    @pytest.mark.asyncio
+    async def test_recover_all_interfaces_announces_restored_connections(self) -> None:
+        """
+        Regression: a heartbeat-driven recovery must announce the restored connection.
+
+        The start of a recovery publishes connection_state=(interface_id, False), which consumers show as
+        a connection problem. Without the matching True event it stays visible after the reconnect.
+        """
+        coordinator, _, event_bus = self._create_coordinator()
+        coordinator._in_failed_state = True
+        for iid in ("iface-1", "iface-2"):
+            coordinator._recovery_states[iid] = InterfaceRecoveryState(interface_id=iid, attempt_count=7)
+
+        states: list[tuple[str, bool] | None] = []
+        event_bus.subscribe(
+            event_type=SystemStatusChangedEvent,
+            event_key=None,
+            handler=lambda *, event: states.append(event.connection_state),
+        )
+
+        async def execute(_self: ConnectionRecoveryCoordinator, *, interface_id: str) -> bool:
+            return interface_id == "iface-1"
+
+        with patch.object(ConnectionRecoveryCoordinator, "_execute_recovery_stages", new=execute):
+            await coordinator._recover_all_interfaces(interface_ids=["iface-1", "iface-2"])
+        await asyncio.sleep(0.01)
+
+        assert ("iface-1", True) in states
+        assert ("iface-2", True) not in states
+        assert coordinator._recovery_states["iface-1"].attempt_count == 0
+        assert coordinator._recovery_states["iface-2"].attempt_count == 7
         coordinator.stop()
 
     @pytest.mark.asyncio

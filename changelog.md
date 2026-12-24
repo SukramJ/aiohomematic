@@ -1,3 +1,17 @@
+# Version 2026.12.12 (unreleased)
+
+## What's Changed
+
+### Fixed
+
+- **A CCU outage of several minutes no longer leaves the central DEGRADED.** When the circuit breaker of the shared
+  JSON-RPC client tripped, the recovery coordinator tracked the backend URL as if it were an interface. No client
+  exists for it, so every recovery failed and the heartbeat repeated it for good although all interfaces were
+  connected again. Only configured interfaces and existing clients are recovered now.
+- **An interface restored by the heartbeat announces its connection again.** After the regular retries were used up,
+  the successful heartbeat recovery did not publish `connection_state=(interface_id, True)`, so the connection
+  problem reported at the start of the outage stayed visible until a reload.
+
 # Version 2026.12.11 (2026-12-20)
 
 ## What's Changed

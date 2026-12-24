@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from aiohomematic.async_support import Looper
+from aiohomematic.central import CentralConfig
 from aiohomematic.central.coordinators import ConnectionRecoveryCoordinator
 from aiohomematic.central.coordinators.connection_recovery import (
     BASE_RETRY_DELAY,
@@ -35,6 +36,8 @@ from aiohomematic.const import CentralState, FailureReason, Interface, RecoveryS
 from aiohomematic.exceptions import AioHomematicException
 
 # pylint: disable=protected-access
+
+_MODULE = "aiohomematic.central.coordinators.connection_recovery"
 
 
 class TestInterfaceRecoveryState:
@@ -3420,3 +3423,219 @@ class TestConnectionRecoveryCoordinatorAdditionalCoverage:
         )
 
         return coordinator, mock_client, event_bus
+
+
+class TestConnectionRecoveryHeartbeatLifecycle:
+    """Tests for the heartbeat task, overlapping recoveries and the resulting central state."""
+
+    @staticmethod
+    def _collect_heartbeats(*, event_bus: EventBus) -> list[HeartbeatTimerFiredEvent]:
+        """Collect all heartbeat events."""
+        fired: list[HeartbeatTimerFiredEvent] = []
+        event_bus.subscribe(
+            event_type=HeartbeatTimerFiredEvent, event_key=None, handler=lambda *, event: fired.append(event)
+        )
+        return fired
+
+    @pytest.mark.asyncio
+    async def test_central_records_connection_incidents(self) -> None:
+        """Regression: the central must pass its incident store to the recovery coordinator."""
+        config = CentralConfig(
+            name="test-central",
+            host="127.0.0.1",
+            username="user",
+            password="pass",
+            central_id="test-central",
+            interface_configs=frozenset(),
+        )
+        central = await config.create_central()
+
+        coordinator = central._connection_recovery_coordinator
+        assert coordinator._incident_recorder is central.cache_coordinator.incident_store
+        coordinator.stop()
+
+    @pytest.mark.asyncio
+    async def test_failed_heartbeat_recovery_is_retried_although_client_is_available(self) -> None:
+        """An interface whose heartbeat recovery failed stays failed, even if its client reports available."""
+        coordinator, _, event_bus = self._create_coordinator()
+        coordinator._recovery_states["iface-1"] = InterfaceRecoveryState(interface_id="iface-1")
+        fired = self._collect_heartbeats(event_bus=event_bus)
+
+        with (
+            patch.object(ConnectionRecoveryCoordinator, "_execute_recovery_stages", new=AsyncMock(return_value=False)),
+            patch(f"{_MODULE}.HEARTBEAT_RETRY_INTERVAL", 0.02),
+        ):
+            await coordinator._handle_max_retries_reached(interface_id="iface-1")
+            await asyncio.sleep(0.15)
+            coordinator.stop()
+
+        assert len(fired) >= 2
+        assert all(event.interface_ids == ("iface-1",) for event in fired)
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_can_be_restarted_after_stop(self) -> None:
+        """Test a stopped heartbeat leaves exactly one loop after a restart."""
+        coordinator, _, event_bus = self._create_coordinator()
+        coordinator._in_failed_state = True
+        coordinator._recovery_states["iface-1"] = InterfaceRecoveryState(interface_id="iface-1")
+        coordinator._client_provider.get_client.return_value.available = False
+        fired = self._collect_heartbeats(event_bus=event_bus)
+
+        with (
+            patch.object(ConnectionRecoveryCoordinator, "_recover_all_interfaces", new=AsyncMock()),
+            patch(f"{_MODULE}.HEARTBEAT_RETRY_INTERVAL", 0.1),
+        ):
+            coordinator._start_heartbeat_timer()
+            await asyncio.sleep(0.01)
+            coordinator._stop_heartbeat_timer()
+            coordinator._start_heartbeat_timer()
+            await asyncio.sleep(0.15)
+            assert len(fired) == 1
+            coordinator.stop()
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_records_recovery_start(self) -> None:
+        """Regression: the metrics of a heartbeat recovery must cover only the current attempt."""
+        coordinator, _, event_bus = self._create_coordinator()
+        coordinator._in_failed_state = True
+        state = InterfaceRecoveryState(interface_id="iface-1")
+        state.stages_completed.append(RecoveryStage.TCP_CHECKING)
+        coordinator._recovery_states["iface-1"] = state
+        completed: list[RecoveryCompletedEvent] = []
+        event_bus.subscribe(
+            event_type=RecoveryCompletedEvent, event_key=None, handler=lambda *, event: completed.append(event)
+        )
+
+        async def execute(_self: ConnectionRecoveryCoordinator, *, interface_id: str) -> bool:
+            await asyncio.sleep(0.02)
+            return True
+
+        with patch.object(ConnectionRecoveryCoordinator, "_execute_recovery_stages", new=execute):
+            await coordinator._recover_all_interfaces(interface_ids=["iface-1"])
+        await asyncio.sleep(0.01)
+        coordinator.stop()
+
+        assert len(completed) == 1
+        assert completed[0].total_duration_ms > 0
+        assert completed[0].stages_completed == ()
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_skips_interface_with_active_recovery(self) -> None:
+        """Regression: a heartbeat must neither recover an interface twice nor touch its retry counter."""
+        coordinator, _, event_bus = self._create_coordinator()
+        coordinator._in_failed_state = True
+        coordinator._failed_interfaces.add("iface-1")
+        coordinator._recovery_states["iface-1"] = InterfaceRecoveryState(interface_id="iface-1", attempt_count=8)
+        coordinator._recovery_states["iface-2"] = InterfaceRecoveryState(interface_id="iface-2", attempt_count=2)
+        coordinator._active_recoveries.add("iface-2")
+        coordinator._client_provider.get_client.return_value.available = False
+        fired = self._collect_heartbeats(event_bus=event_bus)
+        execute = AsyncMock(return_value=False)
+
+        with (
+            patch.object(ConnectionRecoveryCoordinator, "_execute_recovery_stages", new=execute),
+            patch(f"{_MODULE}.HEARTBEAT_RETRY_INTERVAL", 0.02),
+        ):
+            coordinator._start_heartbeat_timer()
+            await asyncio.sleep(0.03)
+            await coordinator._recover_all_interfaces(interface_ids=["iface-2"])
+            coordinator.stop()
+
+        assert fired
+        assert all(event.interface_ids == ("iface-1",) for event in fired)
+        assert "iface-2" not in [call.kwargs["interface_id"] for call in execute.call_args_list]
+        assert coordinator._recovery_states["iface-2"].attempt_count == 2
+        assert "iface-2" in coordinator._active_recoveries
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_success_waits_for_active_recovery(self) -> None:
+        """A heartbeat success must not report RUNNING while another interface is still recovering."""
+        coordinator, state_machine, _ = self._create_coordinator()
+        coordinator._in_failed_state = True
+        coordinator._failed_interfaces.add("iface-1")
+        coordinator._recovery_states["iface-1"] = InterfaceRecoveryState(interface_id="iface-1")
+        coordinator._active_recoveries.add("iface-2")
+
+        with patch.object(ConnectionRecoveryCoordinator, "_execute_recovery_stages", new=AsyncMock(return_value=True)):
+            await coordinator._recover_all_interfaces(interface_ids=["iface-1"])
+        assert state_machine.state == CentralState.RECOVERING
+
+        coordinator._active_recoveries.discard("iface-2")
+        coordinator._transition_after_recovery()
+        assert state_machine.state == CentralState.RUNNING
+        assert coordinator._in_failed_state is False
+        coordinator.stop()
+
+    @pytest.mark.asyncio
+    async def test_recovery_of_interface_without_client_is_executed(self) -> None:
+        """Regression: get_client raises without a client, which must not block the recovery that creates it."""
+        coordinator, state_machine, _ = self._create_coordinator()
+        coordinator._client_provider.has_client.return_value = False
+        coordinator._client_provider.get_client.side_effect = AioHomematicException("No client for iface-1")
+        execute = AsyncMock(return_value=True)
+
+        with patch.object(ConnectionRecoveryCoordinator, "_execute_recovery_stages", new=execute):
+            await coordinator._start_recovery(interface_id="iface-1")
+
+        execute.assert_awaited_once()
+        assert not coordinator._active_recoveries
+        assert state_machine.state == CentralState.RUNNING
+        coordinator.stop()
+
+    @pytest.mark.asyncio
+    async def test_regular_recovery_keeps_retrying_failed_interface(self) -> None:
+        """Regression: a recovered interface must not end the heartbeat of another failed interface."""
+        coordinator, state_machine, _ = self._create_coordinator()
+        coordinator._recovery_states["iface-1"] = InterfaceRecoveryState(interface_id="iface-1", attempt_count=8)
+        await coordinator._handle_max_retries_reached(interface_id="iface-1")
+
+        with patch.object(ConnectionRecoveryCoordinator, "_execute_recovery_stages", new=AsyncMock(return_value=True)):
+            await coordinator._start_recovery(interface_id="iface-2")
+
+        assert state_machine.state == CentralState.DEGRADED
+        assert coordinator._in_failed_state is True
+        coordinator.stop()
+
+    @pytest.mark.asyncio
+    async def test_several_failed_interfaces_share_one_heartbeat(self) -> None:
+        """Regression: every interface reaching max retries started its own heartbeat loop."""
+        coordinator, _, event_bus = self._create_coordinator()
+        coordinator._client_provider.get_client.return_value.available = False
+        fired = self._collect_heartbeats(event_bus=event_bus)
+
+        with (
+            patch.object(ConnectionRecoveryCoordinator, "_recover_all_interfaces", new=AsyncMock()),
+            patch(f"{_MODULE}.HEARTBEAT_RETRY_INTERVAL", 0.1),
+        ):
+            for iid in ("iface-1", "iface-2", "iface-3"):
+                coordinator._recovery_states[iid] = InterfaceRecoveryState(interface_id=iid, attempt_count=8)
+                await coordinator._handle_max_retries_reached(interface_id=iid)
+            await asyncio.sleep(0.15)
+            assert len(fired) == 1
+            assert set(fired[0].interface_ids) == {"iface-1", "iface-2", "iface-3"}
+
+            coordinator._stop_heartbeat_timer()
+            await asyncio.sleep(0.15)
+            assert len(fired) == 1
+            coordinator.stop()
+
+    def _create_coordinator(self) -> tuple[ConnectionRecoveryCoordinator, CentralStateMachine, EventBus]:
+        """Create a coordinator with a real looper, event bus and running state machine."""
+        task_scheduler = Looper()
+        event_bus = EventBus(task_scheduler=task_scheduler)
+        central_info = MagicMock()
+        central_info.name = "test-central"
+        state_machine = CentralStateMachine(central_name="test-central", event_bus=event_bus)
+        state_machine.transition_to(target=CentralState.INITIALIZING, reason="start() called")
+        state_machine.transition_to(target=CentralState.RUNNING, reason="started")
+        coordinator = ConnectionRecoveryCoordinator(
+            central_info=central_info,
+            config_provider=MagicMock(),
+            client_provider=MagicMock(),
+            coordinator_provider=MagicMock(),
+            device_data_refresher=MagicMock(),
+            event_bus=event_bus,
+            task_scheduler=task_scheduler,
+            state_machine=state_machine,
+        )
+        return coordinator, state_machine, event_bus

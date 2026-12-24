@@ -13,6 +13,16 @@
 - **An interface restored by the heartbeat announces its connection again.** After the regular retries were used up,
   the successful heartbeat recovery did not publish `connection_state=(interface_id, True)`, so the connection
   problem reported at the start of the outage could stay visible until a reload.
+- **Only one heartbeat retries failed interfaces.** Every interface that used up its regular retries started a heartbeat
+  loop of its own that could not be stopped, and overlapping runs recovered the same interface several times. An
+  interface with a recovery in progress is skipped now.
+- **A recovered interface no longer ends the retries of another one.** When one interface came back while another had
+  used up its retries, the central switched to RUNNING and the heartbeat stopped. It is DEGRADED now, and the heartbeat
+  goes on until every interface is recovered.
+- **A configured interface without a client is recovered after a circuit breaker trip.** The recovery failed with
+  "Missing client" before its first stage, and the interface was tracked as recovering for good.
+- **Lost and restored connections are recorded as incidents.** The recovery coordinator never received the incident
+  store, so the diagnostics did not contain them.
 
 # Version 2026.12.11 (2026-12-20)
 

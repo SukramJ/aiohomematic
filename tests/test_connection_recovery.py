@@ -1570,7 +1570,7 @@ class TestConnectionRecoveryCoordinatorFullRecovery:
         # No active recoveries
         coordinator._active_recoveries.clear()
 
-        coordinator._transition_after_recovery()
+        coordinator._transition_after_recovery(recovered=True)
 
         state_machine.transition_to.assert_called_with(
             target=CentralState.RUNNING,
@@ -1688,10 +1688,9 @@ class TestConnectionRecoveryCoordinatorRecoverAll:
         ):
             await coordinator._recover_all_interfaces(interface_ids=["iface-1"])
 
-        # We hop through RECOVERING but no transition back to RUNNING/DEGRADED
-        # when every interface failed. The central stays in RECOVERING; the
-        # next heartbeat will try again.
-        assert state_machine.state == CentralState.RECOVERING
+        # We hop through RECOVERING and return to FAILED when every interface
+        # failed. The next heartbeat will try again.
+        assert state_machine.state == CentralState.FAILED
         assert coordinator._in_failed_state is True
         assert not coordinator._active_recoveries
         coordinator.stop()
@@ -3341,7 +3340,7 @@ class TestConnectionRecoveryCoordinatorAdditionalCoverage:
         # Add active recovery
         coordinator._active_recoveries.add("still-recovering")
 
-        coordinator._transition_after_recovery()
+        coordinator._transition_after_recovery(recovered=True)
 
         # Should NOT transition to RUNNING
         state_machine.transition_to.assert_not_called()
@@ -3358,7 +3357,7 @@ class TestConnectionRecoveryCoordinatorAdditionalCoverage:
         # Clear active recoveries (even if there are states in _recovery_states)
         coordinator._active_recoveries.clear()
 
-        coordinator._transition_after_recovery()
+        coordinator._transition_after_recovery(recovered=True)
 
         # Should transition to RUNNING (not DEGRADED) when no active recoveries
         state_machine.transition_to.assert_called()
@@ -3455,6 +3454,42 @@ class TestConnectionRecoveryHeartbeatLifecycle:
         coordinator.stop()
 
     @pytest.mark.asyncio
+    async def test_events_of_failed_interface_are_left_to_heartbeat(self) -> None:
+        """Regression: the connection check moved a DEGRADED central to FAILED by reporting a failed interface."""
+        coordinator, state_machine, event_bus = self._create_coordinator()
+        coordinator._recovery_states["iface-1"] = InterfaceRecoveryState(interface_id="iface-1", attempt_count=8)
+        await coordinator._handle_max_retries_reached(interface_id="iface-1")
+        execute = AsyncMock(return_value=True)
+
+        with patch.object(ConnectionRecoveryCoordinator, "_execute_recovery_stages", new=execute):
+            await coordinator._start_recovery(interface_id="iface-2")
+            assert state_machine.state == CentralState.DEGRADED
+            for attempt_count in (7, 8):
+                coordinator._recovery_states["iface-1"].attempt_count = attempt_count
+                await event_bus.publish(
+                    event=ConnectionLostEvent(
+                        timestamp=datetime.now(),
+                        interface_id="iface-1",
+                        reason="not_available",
+                        detected_at=datetime.now(),
+                    )
+                )
+                await event_bus.publish(
+                    event=CircuitBreakerTrippedEvent(
+                        timestamp=datetime.now(),
+                        interface_id="iface-1",
+                        failure_count=5,
+                        last_failure_reason=None,
+                        cooldown_seconds=30.0,
+                    )
+                )
+                await asyncio.sleep(0.02)
+
+        assert state_machine.state == CentralState.DEGRADED
+        execute.assert_awaited_once()
+        coordinator.stop()
+
+    @pytest.mark.asyncio
     async def test_failed_heartbeat_recovery_is_retried_although_client_is_available(self) -> None:
         """An interface whose heartbeat recovery failed stays failed, even if its client reports available."""
         coordinator, _, event_bus = self._create_coordinator()
@@ -3471,6 +3506,27 @@ class TestConnectionRecoveryHeartbeatLifecycle:
 
         assert len(fired) >= 2
         assert all(event.interface_ids == ("iface-1",) for event in fired)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("other_available", "expected"), [(True, CentralState.DEGRADED), (False, CentralState.FAILED)]
+    )
+    async def test_failed_heartbeat_run_reports_state_of_other_interfaces(
+        self, other_available: bool, expected: CentralState
+    ) -> None:
+        """Regression: a heartbeat run without success left the central in RECOVERING."""
+        coordinator, state_machine, _ = self._create_coordinator()
+        coordinator._in_failed_state = True
+        coordinator._failed_interfaces.add("iface-1")
+        coordinator._recovery_states["iface-1"] = InterfaceRecoveryState(interface_id="iface-1")
+        coordinator._client_provider.interface_ids = frozenset({"iface-1", "iface-2"})
+        coordinator._client_provider.get_client.return_value.available = other_available
+
+        with patch.object(ConnectionRecoveryCoordinator, "_execute_recovery_stages", new=AsyncMock(return_value=False)):
+            await coordinator._recover_all_interfaces(interface_ids=["iface-1"])
+
+        assert state_machine.state == expected
+        coordinator.stop()
 
     @pytest.mark.asyncio
     async def test_heartbeat_can_be_restarted_after_stop(self) -> None:
@@ -3561,9 +3617,32 @@ class TestConnectionRecoveryHeartbeatLifecycle:
         assert state_machine.state == CentralState.RECOVERING
 
         coordinator._active_recoveries.discard("iface-2")
-        coordinator._transition_after_recovery()
+        coordinator._transition_after_recovery(recovered=True)
         assert state_machine.state == CentralState.RUNNING
         assert coordinator._in_failed_state is False
+        coordinator.stop()
+
+    @pytest.mark.asyncio
+    async def test_max_retries_during_other_recovery_ends_degraded(self) -> None:
+        """Regression: the central stayed FAILED if an interface was given up while another one recovered."""
+        coordinator, state_machine, _ = self._create_coordinator()
+        gate = asyncio.Event()
+
+        async def execute(_self: ConnectionRecoveryCoordinator, *, interface_id: str) -> bool:
+            await gate.wait()
+            return True
+
+        with patch.object(ConnectionRecoveryCoordinator, "_execute_recovery_stages", new=execute):
+            other = asyncio.create_task(coordinator._start_recovery(interface_id="iface-2"))
+            await asyncio.sleep(0.01)
+            coordinator._recovery_states["iface-1"] = InterfaceRecoveryState(interface_id="iface-1", attempt_count=8)
+            await coordinator._start_recovery(interface_id="iface-1")
+            assert state_machine.state == CentralState.RECOVERING
+            gate.set()
+            await other
+
+        assert state_machine.state == CentralState.DEGRADED
+        assert coordinator._failed_interfaces == {"iface-1"}
         coordinator.stop()
 
     @pytest.mark.asyncio
@@ -3618,6 +3697,19 @@ class TestConnectionRecoveryHeartbeatLifecycle:
             await asyncio.sleep(0.15)
             assert len(fired) == 1
             coordinator.stop()
+
+    def test_start_recovery_does_not_inherit_last_stage(self) -> None:
+        """Regression: the last stage of a failed attempt must not count as completed in the next one."""
+        state = InterfaceRecoveryState(interface_id="iface-1")
+        state.start_recovery()
+        state.transition_to_stage(new_stage=RecoveryStage.COOLDOWN)
+        state.transition_to_stage(new_stage=RecoveryStage.TCP_CHECKING)
+
+        state.start_recovery()
+        state.transition_to_stage(new_stage=RecoveryStage.COOLDOWN)
+        state.transition_to_stage(new_stage=RecoveryStage.TCP_CHECKING)
+
+        assert state.stages_completed == [RecoveryStage.COOLDOWN]
 
     def _create_coordinator(self) -> tuple[ConnectionRecoveryCoordinator, CentralStateMachine, EventBus]:
         """Create a coordinator with a real looper, event bus and running state machine."""

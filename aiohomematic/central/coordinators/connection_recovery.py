@@ -170,6 +170,8 @@ class InterfaceRecoveryState:
     def start_recovery(self) -> None:
         """Start a new recovery cycle."""
         self.recovery_start_time = time.perf_counter()
+        self.current_stage = RecoveryStage.IDLE
+        self.stage_entered_at = datetime.now()
         self.stages_completed.clear()
 
     def transition_to_stage(self, *, new_stage: RecoveryStage) -> float:
@@ -291,7 +293,7 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
         # Recovery state tracking
         self._recovery_states: dict[str, InterfaceRecoveryState] = {}
         self._active_recoveries: set[str] = set()
-        # Interfaces that used up their regular retries and are left to the heartbeat
+        # Interfaces that only the heartbeat retries: regular retries used up, failed heartbeat run or failed startup
         self._failed_interfaces: set[str] = set()
         self._recovery_semaphore = asyncio.Semaphore(MAX_CONCURRENT_RECOVERIES)
         self._in_failed_state: bool = False
@@ -571,8 +573,8 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
         """
         Return all interfaces the heartbeat has to recover.
 
-        These are interfaces with exhausted retry attempts and interfaces without an available client
-        (startup failure or disconnected). An interface with a recovery in progress is left alone.
+        These are all failed interfaces, even if their client reports available, and interfaces without
+        an available client. An interface with a recovery in progress is left alone.
         """
         interface_ids: list[str] = []
         for iid, state in self._recovery_states.items():
@@ -592,7 +594,8 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
         """Handle when max retries are reached for an interface."""
         self._in_failed_state = True
         self._failed_interfaces.add(interface_id)
-        self._transition_to_failed(interface_id=interface_id)
+        self._active_recoveries.discard(interface_id)
+        self._transition_after_recovery(recovered=False, failed_interface_id=interface_id)
 
         if state := self._recovery_states.get(interface_id):
             await self._emit_recovery_failed(interface_id=interface_id, state=state)
@@ -605,6 +608,14 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
             "Will retry every %d seconds via heartbeat.",
             interface_id,
             int(HEARTBEAT_RETRY_INTERVAL),
+        )
+
+    def _has_connected_interface(self) -> bool:
+        """Return True if a client is available for an interface that is not failed."""
+        return any(
+            self._client_provider.get_client(interface_id=interface_id).available
+            for interface_id in self._client_provider.interface_ids
+            if interface_id not in self._failed_interfaces
         )
 
     async def _heartbeat_loop(self) -> None:
@@ -729,8 +740,9 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
         if not self._is_known_interface(interface_id=interface_id):
             return
 
-        # Circuit breaker trip indicates connection issues - start recovery if not already
-        if interface_id not in self._active_recoveries:
+        # Circuit breaker trip indicates connection issues - start recovery if not already.
+        # A failed interface is left to the heartbeat.
+        if interface_id not in self._active_recoveries and interface_id not in self._failed_interfaces:
 
             async def start_recovery_cb() -> None:
                 await self._start_recovery(interface_id=interface_id)
@@ -751,6 +763,11 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
                 "CONNECTION_RECOVERY: %s already recovering, skipping duplicate event",
                 interface_id,
             )
+            return
+
+        # The connection check reports a failed interface again and again while others keep the central operational
+        if interface_id in self._failed_interfaces:
+            _LOGGER.debug("CONNECTION_RECOVERY: %s is retried by the heartbeat, skipping event", interface_id)
             return
 
         _LOGGER.info(  # i18n-log: ignore
@@ -942,8 +959,7 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
             elif (state := self._recovery_states.get(iid)) is not None:
                 await self._complete_recovery(interface_id=iid, state=state)
 
-        if any(result is True for result in results):
-            self._transition_after_recovery()
+        self._transition_after_recovery(recovered=any(result is True for result in results))
 
     async def _refresh_hub_data_after_recovery(self) -> None:
         """Refresh hub data (system update, programs, sysvars) after recovery."""
@@ -1269,7 +1285,7 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
 
         # Clear JSON-RPC session to force re-authentication
         # This prevents auth errors from stale sessions during recovery
-        # A client that was never created has no session, and get_client would raise for it
+        # get_client raises for a client that was never created
         if self._client_provider.has_client(interface_id=interface_id):
             self._client_provider.get_client(interface_id=interface_id).clear_json_rpc_session()
 
@@ -1282,7 +1298,7 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
                 # Remove from active recoveries BEFORE checking transition state
                 # This ensures _transition_after_recovery() sees correct active_recoveries count
                 self._active_recoveries.discard(interface_id)
-                self._transition_after_recovery()
+                self._transition_after_recovery(recovered=True)
             else:
                 state.record_failure()
                 await self._emit_recovery_attempt(interface_id=interface_id, state=state, success=False)
@@ -1352,20 +1368,28 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
             )
         )
 
-    def _transition_after_recovery(self) -> None:
-        """Transition central state after at least one interface was recovered."""
+    def _transition_after_recovery(self, *, recovered: bool, failed_interface_id: str | None = None) -> None:
+        """
+        Transition central state after a recovery has ended.
+
+        Args:
+            recovered: At least one interface was recovered
+            failed_interface_id: Interface to report if the central is FAILED
+
+        """
         # The last active recovery decides
         if self._active_recoveries:
             return
 
-        # Interfaces that are still failed remain with the heartbeat
-        if self._failed_interfaces:
+        if not self._failed_interfaces:
+            self._transition_to_running()
+            self._in_failed_state = False
+            self._stop_heartbeat_timer()
+        # Failed interfaces remain with the heartbeat
+        elif recovered or self._has_connected_interface():
             self._transition_to_degraded(failed_count=len(self._failed_interfaces))
-            return
-
-        self._transition_to_running()
-        self._in_failed_state = False
-        self._stop_heartbeat_timer()
+        else:
+            self._transition_to_failed(interface_id=failed_interface_id or min(self._failed_interfaces))
 
     async def _transition_stage(self, *, interface_id: str, new_stage: RecoveryStage) -> None:
         """Transition to a new recovery stage and emit event."""

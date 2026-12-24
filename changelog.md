@@ -16,9 +16,12 @@
 - **Only one heartbeat retries failed interfaces.** Every interface that used up its regular retries started a heartbeat
   loop of its own that could not be stopped, and overlapping runs recovered the same interface several times. An
   interface with a recovery in progress is skipped now.
-- **A recovered interface no longer ends the retries of another one.** When one interface came back while another had
-  used up its retries, the central switched to RUNNING and the heartbeat stopped. It is DEGRADED now, and the heartbeat
-  goes on until every interface is recovered.
+- **A recovered interface no longer ends the retries of another one.** If an interface came back after another had used
+  up its retries, the central switched to RUNNING and the heartbeat stopped. The heartbeat goes on now until every
+  interface is recovered.
+- **The central state matches the interfaces after every recovery run.** It is RUNNING if all are recovered, DEGRADED if
+  some are connected and FAILED if none is. Before, it could stay in RECOVERING or FAILED although interfaces were
+  connected.
 - **A configured interface without a client is recovered after a circuit breaker trip.** The recovery failed with
   "Missing client" before its first stage, and the interface was tracked as recovering for good.
 - **Lost and restored connections are recorded as incidents.** The recovery coordinator never received the incident

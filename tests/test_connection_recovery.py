@@ -346,7 +346,7 @@ class TestConnectionRecoveryCoordinatorEventHandlers:
 
         The breaker of the shared JSON-RPC client reports the backend URL as interface_id. No client or
         interface config exists for it, so a recovery could never succeed and the heartbeat would retry
-        it forever, keeping the central DEGRADED although every interface is connected.
+        it forever, and the central would not return to RUNNING although every interface is connected.
         """
         coordinator, _, _ = self._create_coordinator()
         coordinator._client_provider.has_client.return_value = False

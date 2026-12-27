@@ -108,6 +108,17 @@ def _groups(
 class TestResolveChannelGroups:
     """The registered profiles resolve to the channels of the documented layouts."""
 
+    @pytest.mark.parametrize("model", ["BC-RT-TRX-CyG-2", "BC-RT-TRX-CyN", "BC-TC-C-WM-4"])
+    def test_bc_thermostat_binds_the_homegear_channel_type(self, model: str) -> None:
+        """Homegear reports channel 1 of the BC thermostats as CLIMATECONTROL_TRANSCEIVER."""
+        groups = _groups(
+            model=model,
+            category=DataPointCategory.CLIMATE,
+            profile=DeviceProfile.RF_THERMOSTAT,
+            layout=("MAINTENANCE", "CLIMATECONTROL_TRANSCEIVER"),
+        )
+        assert groups == [(1, None, ())]
+
     @pytest.mark.parametrize(
         ("model", "week_profile_channel", "expected_groups"),
         [

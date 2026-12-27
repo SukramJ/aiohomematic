@@ -21,6 +21,7 @@ from aiohomematic.model.custom import DeviceConfig, DeviceProfileRegistry, get_p
 # profile -> (primary, secondary, state) channel types.
 # Source: openccu-loom internal/model/custom/profile_configs.go, ProfileConfigs
 # (PrimaryChannelTypes, SecondaryChannelTypes, StateChannelTypes), commit 3aa6e22a (0.115.0).
+# Not in openccu-loom: CLIMATECONTROL_TRANSCEIVER of RF_THERMOSTAT, the type Homegear reports for the BC thermostats.
 _EXPECTED_CHANNEL_TYPES: dict[DeviceProfile, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
     DeviceProfile.IP_ACCESS_PERMISSION: (("ACCESS_RECEIVER", "ACCESS_TRANSCEIVER"), (), ()),
     DeviceProfile.IP_BUTTON_LOCK: (("MAINTENANCE", "MAINTENANCE_BAT_BL", "MAINTENANCE_BAT_CL"), (), ()),
@@ -70,7 +71,11 @@ _EXPECTED_CHANNEL_TYPES: dict[DeviceProfile, tuple[tuple[str, ...], tuple[str, .
     DeviceProfile.RF_DIMMER_COLOR_TEMP: (("DUAL_WHITE_BRIGHTNESS", "VIRTUAL_DUAL_WHITE_BRIGHTNESS"), (), ()),
     DeviceProfile.RF_DIMMER_WITH_VIRT_CHANNEL: (("DIMMER",), ("VIRTUAL_DIMMER",), ()),
     DeviceProfile.RF_LOCK: (("KEYMATIC",), (), ()),
-    DeviceProfile.RF_THERMOSTAT: (("CLIMATECONTROL_RT_TRANSCEIVER", "THERMALCONTROL_TRANSMIT"), (), ()),
+    DeviceProfile.RF_THERMOSTAT: (
+        ("CLIMATECONTROL_RT_TRANSCEIVER", "CLIMATECONTROL_TRANSCEIVER", "THERMALCONTROL_TRANSMIT"),
+        (),
+        (),
+    ),
     DeviceProfile.RF_THERMOSTAT_GROUP: (("CLIMATECONTROL_RT_TRANSCEIVER",), (), ()),
     DeviceProfile.SIMPLE_RF_THERMOSTAT: (("WEATHER",), (), ()),
 }

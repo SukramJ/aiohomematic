@@ -1,3 +1,13 @@
+# Version 2026.12.13 (2026-12-27)
+
+## What's Changed
+
+### Fixed
+
+- **BC-RT-TRX-CyG, BC-RT-TRX-CyN and BC-TC-C-WM thermostats on Homegear are climate entities again.** Homegear reports
+  their thermostat channel as `CLIMATECONTROL_TRANSCEIVER`. The RF thermostat profile did not accept this channel type
+  since 2026.12.6, so only the generic number and select entities were created (homematicip_local#1495).
+
 # Version 2026.12.12 (2026-12-24)
 
 ## What's Changed

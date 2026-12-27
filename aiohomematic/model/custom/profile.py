@@ -890,7 +890,11 @@ IP_THERMOSTAT_GROUP_CONFIG: Final = ProfileConfig(
 RF_THERMOSTAT_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.RF_THERMOSTAT,
     channel_group=ChannelGroupConfig(
-        primary_channel_types=("CLIMATECONTROL_RT_TRANSCEIVER", "THERMALCONTROL_TRANSMIT"),
+        primary_channel_types=(
+            "CLIMATECONTROL_RT_TRANSCEIVER",
+            "CLIMATECONTROL_TRANSCEIVER",
+            "THERMALCONTROL_TRANSMIT",
+        ),
         fields={
             Field.AUTO_MODE: Parameter.AUTO_MODE,
             Field.BOOST_MODE: Parameter.BOOST_MODE,

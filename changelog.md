@@ -1,3 +1,14 @@
+# Version 2026.12.13 (2026-12-27)
+
+## What's Changed
+
+### Fixed
+
+- **MAX! thermostats on Homegear get their climate data point back.** Since 2026.12.6 a channel is bound only if the
+  profile accepts its type. Homegear describes the climate channel of `BC-RT-TRX-CyG*`, `BC-RT-TRX-CyN` and
+  `BC-TC-C-WM*` as `CLIMATECONTROL_TRANSCEIVER`, which the thermostat profile did not list, so only the generic data
+  points were left (homematicip_local#1495).
+
 # Version 2026.12.12 (2026-12-24)
 
 ## What's Changed

@@ -59,6 +59,20 @@ _RGBW_LAYOUT: tuple[str, ...] = (
     "UNIVERSAL_LIGHT_WEEK_PROFILE",
 )
 
+# Channel layouts of the MAX! thermostats, from the device description files of Homegear
+# (Homegear-MAX 19b48df, misc/Device Description Files/BC-RT-TRX-CyG-2.xml, BC-TC-C-WM-4.xml).
+_MAX_RADIATOR_THERMOSTAT_TYPES: Mapping[int, str] = {
+    0: "MAINTENANCE",
+    1: "CLIMATECONTROL_TRANSCEIVER",
+    3: "CLIMATECONTROL_RECEIVER",
+    4: "WINDOW_SWITCH_RECEIVER",
+}
+_MAX_WALL_THERMOSTAT_TYPES: Mapping[int, str] = {
+    0: "MAINTENANCE",
+    1: "CLIMATECONTROL_TRANSCEIVER",
+    4: "WINDOW_SWITCH_RECEIVER",
+}
+
 
 def _channel_types(*, layout: tuple[str, ...]) -> Mapping[int, str]:
     """Return the channel types of a layout keyed by channel number."""
@@ -144,6 +158,31 @@ class TestResolveChannelGroups:
             device_config=device_config,
         )
         assert [(g.primary_channel, g.state_channel, g.secondary_channels) for g in groups] == [(4, 3, (5,))]
+
+    @pytest.mark.parametrize(
+        ("model", "channel_types"),
+        [
+            ("BC-RT-TRX-CyG", _MAX_RADIATOR_THERMOSTAT_TYPES),
+            ("BC-RT-TRX-CyG-2", _MAX_RADIATOR_THERMOSTAT_TYPES),
+            ("BC-RT-TRX-CyG-3", _MAX_RADIATOR_THERMOSTAT_TYPES),
+            ("BC-RT-TRX-CyN", _MAX_RADIATOR_THERMOSTAT_TYPES),
+            ("BC-TC-C-WM-2", _MAX_WALL_THERMOSTAT_TYPES),
+            ("BC-TC-C-WM-4", _MAX_WALL_THERMOSTAT_TYPES),
+        ],
+    )
+    def test_max_thermostats_bind_their_climate_channel(self, model: str, channel_types: Mapping[int, str]) -> None:
+        """The MAX! thermostats of Homegear get their climate data point on channel 1 (homematicip_local#1495)."""
+        profile_config = get_profile_config(profile_type=DeviceProfile.RF_THERMOSTAT)
+        device_config = _config(model=model, category=DataPointCategory.CLIMATE, profile=DeviceProfile.RF_THERMOSTAT)
+        assert _get_relevant_channels(
+            channel_types=channel_types, profile_config=profile_config, device_config=device_config
+        ) == {1}
+        assert (
+            get_unconfirmed_channels(
+                channel_types=channel_types, profile_config=profile_config, device_config=device_config
+            )
+            == ()
+        )
 
     @pytest.mark.parametrize(
         ("model", "layout", "expected_groups"),

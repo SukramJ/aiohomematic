@@ -3593,7 +3593,10 @@ class TestConnectionRecoveryHeartbeatLifecycle:
             patch(f"{_MODULE}.HEARTBEAT_RETRY_INTERVAL", 0.02),
         ):
             coordinator._start_heartbeat_timer()
-            await asyncio.sleep(0.03)
+            # Wait for the heartbeat's recovery run, not for a fixed time: a loaded runner can start the loop late
+            async with asyncio.timeout(10):
+                while not execute.called:
+                    await asyncio.sleep(0.005)
             await coordinator._recover_all_interfaces(interface_ids=["iface-2"])
             coordinator.stop()
 

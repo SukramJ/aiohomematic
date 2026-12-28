@@ -1,3 +1,15 @@
+# Version 2026.12.14 (2026-12-28)
+
+## What's Changed
+
+### Fixed
+
+- **Entities of a HmIP-eTRV-2 I9F take the device name again if the CCU's channel names lack the model suffix.** A
+  channel can still carry the name `HmIP-eTRV-2 <address>:1` while the CCU reports the model as `HmIP-eTRV-2 I9F`. That
+  name was taken for the user's own, so the climate entity was not the main entity of the device and every entity of the
+  channel repeated model and address. Applies to every model with such a suffix, e.g. `HmIP-eTRV-B-2 R4M`. Entity IDs do
+  not change (homematicip_local#1500).
+
 # Version 2026.12.13 (2026-12-27)
 
 ## What's Changed

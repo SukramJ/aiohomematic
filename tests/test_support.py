@@ -9,6 +9,7 @@ import logging
 import os
 from pathlib import Path
 import ssl
+from types import SimpleNamespace
 from typing import Any, Final
 from unittest.mock import patch
 
@@ -31,6 +32,7 @@ from aiohomematic.converter import _COMBINED_PARAMETER_TO_HM_CONVERTER, convert_
 from aiohomematic.exceptions import AioHomematicException
 from aiohomematic.model.support import (
     _check_channel_name_with_channel_no,
+    _get_base_name_from_channel_or_device,
     convert_value,
     generate_unique_id,
     get_custom_data_point_name,
@@ -960,3 +962,58 @@ class TestFileOperations:
 
         # nonexistent file -> should not raise
         delete_file(directory=str(tmp_path), file_name="does_not_exist")
+
+
+def _named_channel(*, model: str, channel_name: str) -> Any:
+    """Return channel 1 of a device called WC, with the given CCU channel name."""
+    device = SimpleNamespace(
+        model=model,
+        name="WC",
+        device_details_provider=SimpleNamespace(get_name=lambda *, address: channel_name),
+    )
+    return SimpleNamespace(device=device, address="000ABC:1", no=1)
+
+
+class TestDefaultChannelName:
+    """
+    Tests for telling a generated channel name from a user's own.
+
+    The CCU keeps the name it generated when the device was paired; the model it reports can carry a suffix that name
+    does not have.
+    """
+
+    @pytest.mark.parametrize(
+        ("model", "channel_name"),
+        [
+            ("HmIP-eTRV-2", "HmIP-eTRV-2 000ABC:1"),
+            ("HmIP-eTRV-2 I9F", "HmIP-eTRV-2 I9F 000ABC:1"),
+            ("HmIP-eTRV-2 I9F", "HmIP-eTRV-2 000ABC:1"),
+        ],
+    )
+    def test_generated_name_falls_back_to_device(self, model: str, channel_name: str) -> None:
+        """A generated name is replaced by the device name, and the main entity has no name of its own."""
+        channel = _named_channel(model=model, channel_name=channel_name)
+        assert _get_base_name_from_channel_or_device(channel=channel) == "WC:1"
+        name_data = get_custom_data_point_name(
+            channel=channel,
+            is_only_primary_channel=True,
+            ignore_multiple_channels_for_name=False,
+            usage=DataPointUsage.CDP_PRIMARY,
+        )
+        assert name_data.full_name == "WC"
+        assert name_data.name == ""
+
+    @pytest.mark.parametrize(
+        ("model", "channel_name"),
+        [
+            ("HmIP-eTRV-2 I9F", "HmIP-eTRV 000ABC:1"),
+            ("HmIP-eTRV-2", "HmIP-eTRV-2 I9F 000ABC:1"),
+            ("HmIP-eTRV-2 I9F", "HmIP-eTRV-2 000DEF:1"),
+            ("HmIP-eTRV-2 I9F", "Bad 000ABC:1"),
+            ("HmIP-eTRV-2 I9F", "000ABC:1"),
+        ],
+    )
+    def test_other_name_is_kept(self, model: str, channel_name: str) -> None:
+        """Any other name is the user's own."""
+        channel = _named_channel(model=model, channel_name=channel_name)
+        assert _get_base_name_from_channel_or_device(channel=channel) == channel_name

@@ -535,12 +535,23 @@ def generate_channel_unique_id(
 
 def _get_base_name_from_channel_or_device(*, channel: ChannelProtocol) -> str | None:
     """Get the name from channel if it's not default, otherwise from device."""
-    default_channel_name = f"{channel.device.model} {channel.address}"
     # Access device details provider through channel's device
     name = channel.device.device_details_provider.get_name(address=channel.address)
-    if name is None or name == default_channel_name:
+    if name is None or _is_default_channel_name(name=name, model=channel.device.model, address=channel.address):
         return channel.device.name if channel.no is None else f"{channel.device.name}:{channel.no}"
     return name
+
+
+def _is_default_channel_name(*, name: str, model: str, address: str) -> bool:
+    """
+    Check if name is the one the CCU generated: "<model> <channel address>".
+
+    The CCU keeps the name it generated when the device was paired, and the model it reports can carry a suffix that name
+    does not have ("HmIP-eTRV-2" in the name, "HmIP-eTRV-2 I9F" as the model). So the model without trailing words counts
+    as well.
+    """
+    words = model.split(" ")
+    return any(name == f"{' '.join(words[:count])} {address}" for count in range(1, len(words) + 1))
 
 
 def _is_channel_name_ambiguous(*, channel: ChannelProtocol, parameter: str, channel_name: str) -> bool:

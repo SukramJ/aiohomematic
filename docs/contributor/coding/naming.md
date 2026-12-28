@@ -31,7 +31,7 @@ Examples:
 
 Helpers: `get_channel_name_data(channel)` and `_get_base_name_from_channel_or_device(channel)`
 
-- If the channel has a custom name in the CCU and it differs from the default (`"<model> <channel_address>"`), that CCU channel name is used.
+- If the channel has a custom name in the CCU and it differs from the default (`"<model> <channel_address>"`, also with the model without its trailing words, e.g. `HmIP-eTRV-2` for `HmIP-eTRV-2 I9F`), that CCU channel name is used.
 - Otherwise a base name is derived from the device name:
   - If the channel has a channel number (`channel.no` not `None`), the base becomes `<device_name>:<channel_no>`.
   - If there is no channel number, the base is just `<device_name>`.

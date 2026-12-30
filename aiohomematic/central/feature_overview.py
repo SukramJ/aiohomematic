@@ -339,6 +339,7 @@ _CHECKS: Final[Mapping[str, _Check]] = MappingProxyType(
         "device.configure": _always,
         "device.admin": _never,
         "device.firmware_update": _check_any(check=lambda c: c.device_firmware_update),
+        "device.firmware_files": _never,
         "device.communication_test": _never,
         "device.rename": _check_primary(check=lambda c: c.rename),
         "device.values.push": _check_device_values_push,

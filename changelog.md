@@ -8,6 +8,11 @@
   type. A CUxD blind that is reported as `HM-LC-Bl1-FM` has a channel of type `DIMMER`, which the cover profile did not
   list, so only the generic data points were left (homematicip_local#1517).
 
+### Changed
+
+- **`openccu-data` is limited to versions below 2026.12.9.** From that version on the feature catalog contains
+  `device.firmware_files`, which aiohomematic does not implement.
+
 # Version 2026.12.14 (2026-12-28)
 
 ## What's Changed

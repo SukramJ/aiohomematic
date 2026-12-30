@@ -1,3 +1,14 @@
+# Version 2026.12.16 (2026-12-30)
+
+## What's Changed
+
+### Changed
+
+- **`openccu-data` is raised to 2026.12.12, and the upper bound from 2026.12.15 is gone.** The extracted CCU data is on
+  OpenCCU 3.89.16.20261223, with additional and corrected translations, so some displayed texts can change.
+- **The feature overview lists `device.firmware_files` as not supported by the system.** The feature catalog has it as
+  unsupported on every direct connection.
+
 # Version 2026.12.15 (2026-12-30)
 
 ## What's Changed

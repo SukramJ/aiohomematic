@@ -341,7 +341,7 @@ IP_COVER_CONFIG: Final = ProfileConfig(
 RF_COVER_CONFIG: Final = ProfileConfig(
     profile_type=DeviceProfile.RF_COVER,
     channel_group=ChannelGroupConfig(
-        primary_channel_types=("BLIND", "JALOUSIE", "WINMATIC"),
+        primary_channel_types=("BLIND", "DIMMER", "JALOUSIE", "WINMATIC"),
         fields={
             Field.DIRECTION: Parameter.DIRECTION,
             Field.LEVEL: Parameter.LEVEL,

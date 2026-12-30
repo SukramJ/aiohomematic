@@ -122,6 +122,22 @@ def _groups(
 class TestResolveChannelGroups:
     """The registered profiles resolve to the channels of the documented layouts."""
 
+    def test_cuxd_blind_binds_its_dimmer_channel(self) -> None:
+        """A CUxD blind reported as HM-LC-Bl1-FM has a channel of type DIMMER (homematicip_local#1517)."""
+        profile_config = get_profile_config(profile_type=DeviceProfile.RF_COVER)
+        device_configs = DeviceProfileRegistry.get_configs(model="HM-LC-Bl1-FM")
+        assert [c.profile_type for c in device_configs] == [DeviceProfile.RF_COVER]
+        channel_types = {0: "MAINTENANCE", 1: "DIMMER"}
+        assert _get_relevant_channels(
+            channel_types=channel_types, profile_config=profile_config, device_config=device_configs[0]
+        ) == {1}
+        assert (
+            get_unconfirmed_channels(
+                channel_types=channel_types, profile_config=profile_config, device_config=device_configs[0]
+            )
+            == ()
+        )
+
     @pytest.mark.parametrize(
         ("model", "week_profile_channel", "expected_groups"),
         [

@@ -21,7 +21,8 @@ from aiohomematic.model.custom import DeviceConfig, DeviceProfileRegistry, get_p
 # profile -> (primary, secondary, state) channel types.
 # Source: openccu-loom internal/model/custom/profile_configs.go, ProfileConfigs
 # (PrimaryChannelTypes, SecondaryChannelTypes, StateChannelTypes), commit 3aa6e22a (0.115.0).
-# CLIMATECONTROL_TRANSCEIVER (MAX! thermostats on Homegear) was added to both stacks for homematicip_local#1495.
+# CLIMATECONTROL_TRANSCEIVER (MAX! thermostats on Homegear) was added to both stacks for homematicip_local#1495,
+# DIMMER as a cover channel (CUxD blinds reported as HM-LC-Bl1-FM) for homematicip_local#1517.
 _EXPECTED_CHANNEL_TYPES: dict[DeviceProfile, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
     DeviceProfile.IP_ACCESS_PERMISSION: (("ACCESS_RECEIVER", "ACCESS_TRANSCEIVER"), (), ()),
     DeviceProfile.IP_BUTTON_LOCK: (("MAINTENANCE", "MAINTENANCE_BAT_BL", "MAINTENANCE_BAT_CL"), (), ()),
@@ -64,7 +65,7 @@ _EXPECTED_CHANNEL_TYPES: dict[DeviceProfile, tuple[tuple[str, ...], tuple[str, .
     DeviceProfile.IP_THERMOSTAT: (("CLIMATE_TRANSCEIVER", "HEATING_CLIMATECONTROL_TRANSCEIVER"), (), ()),
     DeviceProfile.IP_THERMOSTAT_GROUP: (("HEATING_CLIMATECONTROL_TRANSCEIVER",), (), ()),
     DeviceProfile.RF_BUTTON_LOCK: ((), (), ()),
-    DeviceProfile.RF_COVER: (("BLIND", "JALOUSIE", "WINMATIC"), (), ()),
+    DeviceProfile.RF_COVER: (("BLIND", "DIMMER", "JALOUSIE", "WINMATIC"), (), ()),
     DeviceProfile.RF_DIMMER: (("DIMMER", "VIRTUAL_DIMMER"), (), ()),
     DeviceProfile.RF_DIMMER_COLOR: (("DIMMER",), (), ()),
     DeviceProfile.RF_DIMMER_COLOR_FIXED: (("DIMMER",), (), ()),

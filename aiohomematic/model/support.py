@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from enum import StrEnum
 from functools import lru_cache
 import logging
+import math
 from typing import Any, Final
 
 from slugify import slugify
@@ -76,6 +77,9 @@ _BINARY_SENSOR_TRUE_VALUE_DICT_FOR_VALUE_LIST: Final[Mapping[tuple[str, ...], st
     ("DRY", "RAIN"): "RAIN",
     ("STABLE", "NOT_STABLE"): "NOT_STABLE",
 }
+
+# The counterparts of the strings accepted by to_bool
+_FALSE_STRINGS: Final[frozenset[str]] = frozenset({"n", "no", "f", "false", "off", "0"})
 
 
 class ChannelNameData:
@@ -582,6 +586,9 @@ def convert_value(*, value: Any, target_type: ParameterType, value_list: tuple[s
     """
     Convert a value to target_type with safe memoization.
 
+    Return None for a BOOL that is neither true nor false, for an index outside of the
+    value list of a BOOL, and for a number that is not finite.
+
     To avoid redundant conversions across layers, we use an internal
     LRU-cached helper for hashable inputs. For unhashable inputs, we
     fall back to a direct conversion path.
@@ -608,13 +615,11 @@ def _convert_value_noncached(*, value: Any, target_type: ParameterType, value_li
         if value_list:
             # relevant for ENUMs retyped to a BOOL
             return _get_binary_sensor_value(value=value, value_list=value_list)
-        if isinstance(value, str):
-            return to_bool(value=value)
-        return bool(value)
-    if target_type == ParameterType.FLOAT:
-        return float(value)
-    if target_type == ParameterType.INTEGER:
-        return int(float(value))
+        return _get_bool_value(value=value)
+    if target_type in (ParameterType.FLOAT, ParameterType.INTEGER):
+        if not math.isfinite(number := float(value)):
+            return None
+        return number if target_type == ParameterType.FLOAT else int(number)
     if target_type == ParameterType.STRING:
         return str(value)
     return value
@@ -629,15 +634,31 @@ def is_binary_sensor(*, parameter_data: ParameterData) -> bool:
     return False
 
 
-def _get_binary_sensor_value(*, value: int, value_list: tuple[str, ...]) -> bool:
-    """Return, the value of a binary_sensor."""
-    try:
-        str_value = value_list[value]
-        if true_value := _BINARY_SENSOR_TRUE_VALUE_DICT_FOR_VALUE_LIST.get(value_list):
-            return str_value == true_value
-    except IndexError:
-        pass
+def _get_binary_sensor_value(*, value: int, value_list: tuple[str, ...]) -> bool | None:
+    """Return the value of a binary_sensor, or None for an index outside of the value list."""
+    if not 0 <= value < len(value_list):
+        return None
+    if true_value := _BINARY_SENSOR_TRUE_VALUE_DICT_FOR_VALUE_LIST.get(value_list):
+        return value_list[value] == true_value
     return False
+
+
+def _get_bool_value(*, value: Any) -> bool | None:
+    """Return the bool of a reported or commanded value, or None if it is neither true nor false."""
+    if isinstance(value, str):
+        if to_bool(value=value):
+            return True
+        if value.strip().lower() in _FALSE_STRINGS:
+            return False
+        try:
+            value = float(value)
+        except ValueError:
+            return None
+    if value == 1:
+        return True
+    if value == 0:
+        return False
+    return None
 
 
 def check_channel_is_the_only_primary_channel(

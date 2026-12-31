@@ -43,7 +43,7 @@ class TestRfLock:
         lock: CustomDpRfLock = cast(CustomDpRfLock, get_prepared_custom_data_point(central, "VCU0000146", 1))
         assert lock.usage == DataPointUsage.CDP_PRIMARY
 
-        assert lock.is_locked is True
+        assert lock.is_locked is None
         await lock.unlock()
         assert mock_client.method_calls[-1] == call.set_value(
             channel_address="VCU0000146:1",
@@ -146,7 +146,7 @@ class TestIpLock:
             "unlock",
         )
 
-        assert lock.is_locked is False
+        assert lock.is_locked is None
         await lock.lock()
         assert mock_client.method_calls[-1] == call.set_value(
             channel_address="VCU9724704:1",

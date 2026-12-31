@@ -55,7 +55,7 @@ class TestCustomSwitch:
 
         await switch.turn_off()
         assert switch.value is False
-        assert switch.group_value is False
+        assert switch.group_value is None
         await switch.turn_on()
         assert mock_client.method_calls[-1] == call.set_value(
             channel_address="VCU2128127:4",

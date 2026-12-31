@@ -194,7 +194,7 @@ class TestDeviceAvailability:
         """Test device CONFIG_PENDING parameter and paramset description save triggering."""
         central, _, _ = central_client_factory_with_homegear_client
         device = central.device_coordinator.get_device(address="VCU2128127")
-        assert device._availability._dp_config_pending.value is False
+        assert device._availability._dp_config_pending.value is None
         cache_hash = central.cache_coordinator.paramset_descriptions.content_hash
         last_save_triggered = central.cache_coordinator.paramset_descriptions.last_save_triggered
         await central.event_coordinator.data_point_event(

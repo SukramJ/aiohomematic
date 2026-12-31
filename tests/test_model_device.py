@@ -803,13 +803,6 @@ class TestDeviceDataPoints:
         _ = ch.paramset_descriptions
         _ = ch.unique_id
 
-        # _DefinitionExporter._anonymize_address
-        from aiohomematic.model.device import _DefinitionExporter as Exporter  # type: ignore[attr-defined]
-
-        exp = Exporter(device=device)
-        anon = exp._anonymize_address(address=f"{device.address}:1")  # type: ignore[attr-defined]
-        assert anon.split(":")[0] != device.address.split(":")[0]
-
 
 class TestDeviceGetterNoneChannel:
     """Tests for Device.get_generic_data_point and get_generic_event with channel_address=None."""

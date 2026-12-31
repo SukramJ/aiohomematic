@@ -62,18 +62,23 @@ from collections.abc import Awaitable, Callable
 from functools import partial
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, BinaryIO, Final, Protocol, cast, runtime_checkable
 import zipfile
 
 from slugify import slugify
 
 from aiohomematic import compat
 from aiohomematic.property_decorators import DelegatedProperty
+from aiohomematic.support.file_ops import write_file_atomic
 
 if TYPE_CHECKING:
     from aiohomematic.interfaces import TaskSchedulerProtocol
 
 _LOGGER: Final = logging.getLogger(__name__)
+
+_ZIP_SUFFIX: Final = ".zip"
+# Glob endings of the files a storage writes: JSON, ZIP archive, leftover temporary file.
+STORAGE_FILE_SUFFIXES: Final[tuple[str, ...]] = (".json", f".json{_ZIP_SUFFIX}", ".json*.tmp")
 
 # Type alias for migration function
 MigrateFunc = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -441,7 +446,7 @@ class Storage(StorageProtocol):
         file_path = Path(self._file_path)
         # Check if file exists, try ZIP variant if not
         if not file_path.exists():
-            zip_path = Path(f"{self._file_path}.zip")
+            zip_path = Path(f"{self._file_path}{_ZIP_SUFFIX}")
             if zip_path.exists():
                 return self._load_from_zip(zip_path=str(zip_path))
             return None
@@ -466,10 +471,9 @@ class Storage(StorageProtocol):
         return {"data": raw_data, "_version": 1}
 
     def _remove_sync(self) -> None:
-        """Remove storage file synchronously."""
-        file_path = Path(self._file_path)
-        if file_path.exists():
-            file_path.unlink()
+        """Remove storage file synchronously, also in its ZIP variant, which load() falls back to."""
+        for file_path in (Path(self._file_path), Path(f"{self._file_path}{_ZIP_SUFFIX}")):
+            file_path.unlink(missing_ok=True)
 
     async def _save_internal(self, *, data: dict[str, Any] | list[Any]) -> None:
         """Save data internally without acquiring lock."""
@@ -493,25 +497,18 @@ class Storage(StorageProtocol):
         except TypeError as exc:
             raise StorageError(f"Data not serializable for '{self._key}': {exc}") from exc  # i18n-exc: ignore
 
-        # Determine target path and temp path
-        target_path = Path(f"{self._file_path}.zip" if self._as_zip else self._file_path)
-        temp_path = target_path.with_name(f"{target_path.name}.tmp")
-
-        try:
+        def write(file: BinaryIO) -> None:
+            """Write the serialized data, optionally as ZIP archive."""
             if self._as_zip:
-                # Write as ZIP archive
-                with zipfile.ZipFile(temp_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+                with zipfile.ZipFile(file, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
                     zf.writestr(f"{self._key}.json", serialized)
             else:
-                # Write as plain JSON
-                with temp_path.open("wb") as f:
-                    f.write(serialized)
-            temp_path.chmod(0o600)
-            temp_path.replace(target_path)
+                file.write(serialized)
+
+        target_path = Path(f"{self._file_path}{_ZIP_SUFFIX}" if self._as_zip else self._file_path)
+        try:
+            write_file_atomic(path=target_path, write_func=write)
         except OSError as exc:
-            # Clean up temp file on failure
-            if temp_path.exists():
-                temp_path.unlink()
             raise StorageError(f"Failed to save storage '{self._key}': {exc}") from exc  # i18n-exc: ignore
 
     def _trigger_delayed_save(self) -> None:
@@ -592,8 +589,8 @@ class LocalStorageFactory(StorageFactoryProtocol):
         """
         Remove all storage files for this central unit.
 
-        Deletes all JSON files matching the central name pattern in the
-        specified directory. Useful for clearing caches or resetting state.
+        Deletes all JSON files, ZIP archives and leftover temporary files of
+        this central in the specified directory. Useful for clearing caches or resetting state.
 
         Args:
             sub_directory: Optional subdirectory to clean. If None, cleans
@@ -664,11 +661,13 @@ class LocalStorageFactory(StorageFactoryProtocol):
         if not dir_path.exists():
             return 0
 
-        # Pattern: {central_name}*.json
+        # A slug has no underscore, so the pattern does not match the files of another central
+        # whose name only starts with the name of this one.
         deleted_count = 0
-        for file_path in dir_path.glob(f"{slugify(self._central_name)}*.json"):
-            if file_path.is_file():
-                file_path.unlink()
-                deleted_count += 1
+        for suffix in STORAGE_FILE_SUFFIXES:
+            for file_path in dir_path.glob(f"{slugify(self._central_name)}_*{suffix}"):
+                if file_path.is_file():
+                    file_path.unlink()
+                    deleted_count += 1
 
         return deleted_count

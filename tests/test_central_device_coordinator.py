@@ -123,6 +123,7 @@ class _FakeClient:
     def __init__(self, *, interface_id: str) -> None:
         """Initialize a fake client."""
         self.interface_id = interface_id
+        self.list_devices = AsyncMock(return_value=())
         self._device_description_override: DeviceDescription | None = None
 
     async def accept_device_in_inbox(self, *, device_address: str) -> bool:
@@ -580,8 +581,8 @@ class TestDeviceCoordinatorRemoveOperations:
 
         central.device_registry.add_device_sync(device=device)
 
-        # Mock delete_devices at class level
-        with patch.object(DeviceCoordinator, "delete_devices", new=AsyncMock()) as mock_delete:
+        # Mock _delete_devices at class level
+        with patch.object(DeviceCoordinator, "_delete_devices", new=AsyncMock()) as mock_delete:
             coordinator = DeviceCoordinator(
                 central_info=central,
                 client_provider=central,
@@ -601,7 +602,7 @@ class TestDeviceCoordinatorRemoveOperations:
             )  # type: ignore[arg-type]
             await coordinator.delete_device(interface_id="BidCos-RF", device_address="VCU0000001")
 
-            # Should have called delete_devices with device and channel addresses
+            # Should have called _delete_devices with device and channel addresses
             mock_delete.assert_called_once()
             call_args = mock_delete.call_args
             assert "VCU0000001" in call_args.kwargs["addresses"]
@@ -654,14 +655,17 @@ class TestDeviceCoordinatorRemoveOperations:
             task_scheduler=central.looper,
         )  # type: ignore[arg-type]
 
-        device1 = _FakeDevice(address="VCU0000001")
-        device2 = _FakeDevice(address="VCU0000002")
+        device1 = _FakeDevice(address="VCU0000001", interface_id="BidCos-RF")
+        device2 = _FakeDevice(address="VCU0000002", interface_id="BidCos-RF")
 
         device1.remove = MagicMock()  # type: ignore[method-assign]
         device2.remove = MagicMock()  # type: ignore[method-assign]
 
         central.device_registry.add_device_sync(device=device1)
         central.device_registry.add_device_sync(device=device2)
+
+        # The backend no longer lists them
+        central.client_coordinator.add_client(client=_FakeClient(interface_id="BidCos-RF"))
 
         await coordinator.delete_devices(
             interface_id="BidCos-RF",
@@ -776,12 +780,12 @@ class TestDeviceCoordinatorDeviceCreation:
             )  # type: ignore[arg-type]
 
             # Same device address on two interfaces (HmIP-RF + VirtualDevices)
-            coordinator._delayed_device_descriptions["HmIP-RF"]["VCU0000001"] = [
-                {"ADDRESS": "VCU0000001", "PARENT": "", "TYPE": "HmIP-FSM", "CHILDREN": ["VCU0000001:1"]}
-            ]
-            coordinator._delayed_device_descriptions["VirtualDevices"]["VCU0000001"] = [
-                {"ADDRESS": "VCU0000001:18", "PARENT": "VCU0000001", "TYPE": "HEATING_GROUP_CHANNEL"}
-            ]
+            coordinator._delayed_device_descriptions["HmIP-RF"]["VCU0000001"] = {
+                "VCU0000001": {"ADDRESS": "VCU0000001", "PARENT": "", "TYPE": "HmIP-FSM", "CHILDREN": ["VCU0000001:1"]}
+            }
+            coordinator._delayed_device_descriptions["VirtualDevices"]["VCU0000001"] = {
+                "VCU0000001:18": {"ADDRESS": "VCU0000001:18", "PARENT": "VCU0000001", "TYPE": "HEATING_GROUP_CHANNEL"}
+            }
 
             # Confirm device on HmIP-RF
             await coordinator.add_new_devices_manually(
@@ -896,9 +900,9 @@ class TestDeviceCoordinatorDeviceCreation:
             )  # type: ignore[arg-type]
 
             # Only one of two addresses has descriptions
-            coordinator._delayed_device_descriptions["BidCos-RF"]["VCU0000001"] = [
-                {"ADDRESS": "VCU0000001", "PARENT": "", "TYPE": "HM-Test", "CHILDREN": ["VCU0000001:1"]}
-            ]
+            coordinator._delayed_device_descriptions["BidCos-RF"]["VCU0000001"] = {
+                "VCU0000001": {"ADDRESS": "VCU0000001", "PARENT": "", "TYPE": "HM-Test", "CHILDREN": ["VCU0000001:1"]}
+            }
 
             await coordinator.add_new_devices_manually(
                 interface_id="BidCos-RF",
@@ -937,9 +941,9 @@ class TestDeviceCoordinatorDeviceCreation:
             )  # type: ignore[arg-type]
 
             # Pre-populate delayed device descriptions (simulates delayed device creation)
-            coordinator._delayed_device_descriptions["BidCos-RF"]["VCU0000001"] = [
-                {"ADDRESS": "VCU0000001", "PARENT": "", "TYPE": "HM-Test", "CHILDREN": ["VCU0000001:1"]}
-            ]
+            coordinator._delayed_device_descriptions["BidCos-RF"]["VCU0000001"] = {
+                "VCU0000001": {"ADDRESS": "VCU0000001", "PARENT": "", "TYPE": "HM-Test", "CHILDREN": ["VCU0000001:1"]}
+            }
 
             await coordinator.add_new_devices_manually(
                 interface_id="BidCos-RF",

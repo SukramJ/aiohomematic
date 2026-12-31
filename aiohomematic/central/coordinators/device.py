@@ -16,7 +16,7 @@ The DeviceCoordinator provides:
 
 import asyncio
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
 import logging
 from typing import Any, Final
@@ -74,6 +74,11 @@ from aiohomematic.store.types import IncidentSeverity, IncidentType
 from aiohomematic.support import extract_exc_args
 
 _LOGGER: Final = logging.getLogger(__name__)
+
+# Waiting times (seconds) before the backend is asked for its devices. The callback about a change can
+# arrive before the change shows in listDevices: rfd reports a deletion before it carries it out
+# (OpenCCU-Base, RFManager::DeleteDevice).
+_CONFIRMATION_DELAYS: Final[tuple[float, ...]] = (0.0, 5.0, 30.0)
 
 
 class DeviceCoordinator(FirmwareDataRefresherProtocol):
@@ -159,8 +164,9 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
         self._parameter_visibility_provider: Final = parameter_visibility_provider
         self._paramset_description_provider: Final = paramset_description_provider
         self._task_scheduler: Final = task_scheduler
-        self._delayed_device_descriptions: Final[dict[str, dict[str, list[DeviceDescription]]]] = defaultdict(
-            lambda: defaultdict(list)
+        # interface_id -> device address -> device/channel address -> description
+        self._delayed_device_descriptions: Final[dict[str, dict[str, dict[str, DeviceDescription]]]] = defaultdict(
+            lambda: defaultdict(dict)
         )
         self._device_add_semaphore: Final = asyncio.Semaphore()
 
@@ -189,6 +195,10 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
             )
             else SourceOfDeviceCreation.INIT
         )
+        if self._config_provider.config.delay_new_device_creation and source == SourceOfDeviceCreation.NEW:
+            device_descriptions = await self._confirm_new_device_descriptions(
+                interface_id=interface_id, device_descriptions=device_descriptions
+            )
         await self._add_new_devices(interface_id=interface_id, device_descriptions=device_descriptions, source=source)
 
     async def add_new_devices_manually(self, *, interface_id: str, address_names: Mapping[str, str | None]) -> None:
@@ -218,14 +228,14 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
                     interface_id,
                 )
                 continue
-            device_descriptions.extend(dds)
+            device_descriptions.extend(dds.values())
 
             await client.accept_device_in_inbox(device_address=address)
 
             if device_name:
                 await self._rename_new_device(
                     client=client,
-                    device_descriptions=tuple(dds),
+                    device_descriptions=tuple(dds.values()),
                     device_name=device_name,
                 )
 
@@ -461,6 +471,8 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
         """
         Delete a device from central.
 
+        This is the request of the user of the library. The backend is not asked.
+
         Args:
         ----
             interface_id: Interface identifier
@@ -476,12 +488,16 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
         if (device := self.device_registry.get_device(address=device_address)) is None:
             return
 
-        await self.delete_devices(interface_id=interface_id, addresses=(device_address, *tuple(device.channels.keys())))
+        await self._delete_devices(
+            interface_id=interface_id, addresses=(device_address, *tuple(device.channels.keys()))
+        )
 
-    @callback_backend_system(system_event=SystemEventType.DELETE_DEVICES)
     async def delete_devices(self, *, interface_id: str, addresses: tuple[str, ...]) -> None:
         """
-        Delete multiple devices from central.
+        Delete the devices the backend no longer has (callback from backend).
+
+        A device is only removed when the list of the backend does not contain it. As long as
+        the backend does not answer or still lists the device, the device stays.
 
         Args:
         ----
@@ -495,14 +511,40 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
             str(addresses),
         )
 
-        for address in addresses:
-            if device := self.device_registry.get_device(address=address):
-                await self.remove_device(device=device)
+        known = {
+            address: device
+            for address in addresses
+            if (device := self.device_registry.get_device(address=address)) is not None
+            and device.interface_id == interface_id
+        }
+        if not known:
+            return
 
-        await self._coordinator_provider.cache_coordinator.save_all(
-            save_device_descriptions=True,
-            save_paramset_descriptions=True,
-        )
+        def _is_gone(listed: Mapping[str, DeviceDescription]) -> bool:
+            """Return if the backend lists none of the addresses."""
+            return known.keys().isdisjoint(listed)
+
+        if (listed := await self._get_backend_devices(interface_id=interface_id, is_expected=_is_gone)) is None:
+            _LOGGER.warning(  # i18n-log: ignore
+                "DELETE_DEVICES: Keeping %i device(s), %s does not answer",
+                len({device.address for device in known.values()}),
+                interface_id,
+            )
+            return
+
+        if gone := tuple(address for address, device in known.items() if device.address not in listed):
+            await self._delete_devices(interface_id=interface_id, addresses=gone)
+
+        # Only channels are gone, the device itself is still there: take over its new structure
+        for device_address in {
+            device.address for address, device in known.items() if address not in listed and device.address in listed
+        }:
+            await self.update_device(interface_id=interface_id, device_address=device_address)
+
+        if still_listed := sorted(address for address in known if address in listed):
+            _LOGGER.info(  # i18n-log: ignore
+                "DELETE_DEVICES: Keeping %s, %s still has them", ", ".join(still_listed[:10]), interface_id
+            )
 
     def get_channel(self, *, channel_address: str) -> ChannelProtocol | None:
         """
@@ -605,22 +647,7 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
         client = self._coordinator_provider.client_coordinator.get_client(interface_id=interface_id)
 
         for device_address in device_addresses:
-            # Get existing device
-            if device := self.device_registry.get_device(address=device_address):
-                # Remove from caches to force refresh
-                self._coordinator_provider.cache_coordinator.device_descriptions.remove_device(device=device)
-                self._coordinator_provider.cache_coordinator.paramset_descriptions.remove_device(device=device)
-                await self.remove_device(device=device)
-
-            # Fetch fresh device descriptions and recreate.
-            # The device was dropped from the caches above, so its channel descriptions
-            # must be fetched as well.
-            await self.refresh_device_descriptions_and_create_missing_devices(
-                client=client,
-                refresh_only_existing=False,
-                device_address=device_address,
-                include_channel_descriptions=True,
-            )
+            await self._reload_device(client=client, device_address=device_address)
 
         # Save updated caches
         await self._coordinator_provider.cache_coordinator.save_all(
@@ -634,7 +661,6 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
         client: DeviceDiscoveryWithIdentityProtocol,
         refresh_only_existing: bool,
         device_address: str | None = None,
-        include_channel_descriptions: bool = False,
     ) -> None:
         """
         Refresh device descriptions and create missing devices.
@@ -644,21 +670,14 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
             client: Client to use for refreshing
             refresh_only_existing: Whether to only refresh existing devices
             device_address: Optional device address to refresh
-            include_channel_descriptions: Whether the channel descriptions of the device
-                must be fetched as well. Required whenever the caller has dropped the
-                device from the caches beforehand, because ``getDeviceDescription``
-                returns the device level only and a device without cached channel
-                descriptions ends up without any channel data point.
 
         """
         device_descriptions: tuple[DeviceDescription, ...] | None = None
 
         if device_address:
-            if include_channel_descriptions:
-                device_descriptions = await client.get_all_device_descriptions(device_address=device_address)
-            elif (device_description := await client.get_device_description(address=device_address)) is not None:
+            if (device_description := await client.get_device_description(address=device_address)) is not None:
                 device_descriptions = (device_description,)
-        if not device_descriptions:
+        else:
             device_descriptions = await client.list_devices()
 
         if (
@@ -827,19 +846,9 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
             )
             return
 
-        # Remove old device from registry and caches
-        if old_device := self.device_registry.get_device(address=old_device_address):
-            self._coordinator_provider.cache_coordinator.device_descriptions.remove_device(device=old_device)
-            self._coordinator_provider.cache_coordinator.paramset_descriptions.remove_device(device=old_device)
-            await self.remove_device(device=old_device)
-
-        # Fetch and create new device
         client = self._coordinator_provider.client_coordinator.get_client(interface_id=interface_id)
-        await self.refresh_device_descriptions_and_create_missing_devices(
-            client=client,
-            refresh_only_existing=False,
-            device_address=new_device_address,
-            include_channel_descriptions=True,
+        await self._reload_device(
+            client=client, device_address=new_device_address, replaced_device_address=old_device_address
         )
 
         # Save updated caches
@@ -877,22 +886,8 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
             )
             return
 
-        # Get existing device to collect all channel addresses for cache invalidation
-        if device := self.device_registry.get_device(address=device_address):
-            # Remove device from caches using the device's channel information
-            self._coordinator_provider.cache_coordinator.device_descriptions.remove_device(device=device)
-            self._coordinator_provider.cache_coordinator.paramset_descriptions.remove_device(device=device)
-            # Remove the Device object from registry
-            await self.remove_device(device=device)
-
-        # Fetch fresh device descriptions from backend
         client = self._coordinator_provider.client_coordinator.get_client(interface_id=interface_id)
-        await self.refresh_device_descriptions_and_create_missing_devices(
-            client=client,
-            refresh_only_existing=False,
-            device_address=device_address,
-            include_channel_descriptions=True,
-        )
+        await self._reload_device(client=client, device_address=device_address)
 
         # Save updated caches
         await self._coordinator_provider.cache_coordinator.save_all(
@@ -1252,6 +1247,78 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
             )
         )
 
+    async def _confirm_new_device_descriptions(
+        self, *, interface_id: str, device_descriptions: tuple[DeviceDescription, ...]
+    ) -> tuple[DeviceDescription, ...]:
+        """
+        Return the descriptions of unknown devices as the backend lists them.
+
+        Unknown devices wait for the user (delay_new_device_creation). Only devices that the
+        backend has are worth asking about.
+        """
+        new_addresses = {
+            dev_desc["ADDRESS"]
+            for dev_desc in self._identify_new_device_descriptions(
+                device_descriptions=device_descriptions, interface_id=interface_id
+            )
+        }
+        if not new_addresses or not self._coordinator_provider.client_coordinator.has_client(interface_id=interface_id):
+            return device_descriptions
+
+        def _is_listed(listed: Mapping[str, DeviceDescription]) -> bool:
+            """Return if the backend lists all new addresses."""
+            return new_addresses <= listed.keys()
+
+        listed = await self._get_backend_devices(interface_id=interface_id, is_expected=_is_listed) or {}
+        if unconfirmed := new_addresses - listed.keys():
+            _LOGGER.warning(  # i18n-log: ignore
+                "ADD_NEW_DEVICES: %i new device/channel address(es) are not confirmed by %s, skipping them",
+                len(unconfirmed),
+                interface_id,
+            )
+        return tuple(
+            listed[address] if address in new_addresses else dev_desc
+            for dev_desc in device_descriptions
+            if (address := dev_desc["ADDRESS"]) not in unconfirmed
+        )
+
+    @callback_backend_system(system_event=SystemEventType.DELETE_DEVICES)
+    async def _delete_devices(self, *, interface_id: str, addresses: tuple[str, ...]) -> None:
+        """Remove the devices with these addresses from central and caches."""
+        for address in addresses:
+            if (
+                device := self.device_registry.get_device(address=address)
+            ) is not None and device.interface_id == interface_id:
+                await self.remove_device(device=device)
+
+        await self._coordinator_provider.cache_coordinator.save_all(
+            save_device_descriptions=True,
+            save_paramset_descriptions=True,
+        )
+
+    async def _get_backend_devices(
+        self, *, interface_id: str, is_expected: Callable[[Mapping[str, DeviceDescription]], bool]
+    ) -> Mapping[str, DeviceDescription] | None:
+        """
+        Return the devices and channels the backend has, by address.
+
+        Ask again after a while when the backend does not answer or the answer is not the
+        expected one. Return the last answer, None if there was none.
+        """
+        listed: Mapping[str, DeviceDescription] | None = None
+        for delay in _CONFIRMATION_DELAYS:
+            if delay:
+                await asyncio.sleep(delay)
+            if not self._coordinator_provider.client_coordinator.has_client(interface_id=interface_id):
+                break
+            client = self._coordinator_provider.client_coordinator.get_client(interface_id=interface_id)
+            if (device_descriptions := await client.list_devices()) is None:
+                continue
+            listed = {dev_desc["ADDRESS"]: dev_desc for dev_desc in device_descriptions}
+            if is_expected(listed):
+                break
+        return listed
+
     def _identify_devices_missing_paramsets(
         self, *, interface_id: str, device_descriptions: tuple[DeviceDescription, ...]
     ) -> tuple[DeviceDescription, ...]:
@@ -1385,6 +1452,55 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
             not in known_addresses
         )
 
+    async def _reload_device(
+        self,
+        *,
+        client: DeviceDiscoveryWithIdentityProtocol,
+        device_address: str,
+        replaced_device_address: str | None = None,
+    ) -> None:
+        """
+        Build a device anew from the descriptions of the backend.
+
+        The descriptions are fetched first. Without an answer everything stays as it is.
+        """
+        interface_id = client.interface_id
+        device_descriptions = await client.get_all_device_descriptions(device_address=device_address)
+        if not device_descriptions:
+            _LOGGER.warning(  # i18n-log: ignore
+                "RELOAD_DEVICE: No description of %s from %s, keeping the current state", device_address, interface_id
+            )
+            return
+
+        cache_coordinator = self._coordinator_provider.cache_coordinator
+
+        # A channel whose description could not be fetched keeps the cached one
+        fetched = {dev_desc["ADDRESS"] for dev_desc in device_descriptions}
+        device_descriptions += tuple(
+            cache_coordinator.device_descriptions.get_device_description(interface_id=interface_id, address=address)
+            for address in device_descriptions[0].get("CHILDREN", ())
+            if address not in fetched
+            and cache_coordinator.device_descriptions.has_address(interface_id=interface_id, address=address)
+        )
+
+        is_known = False
+        for address in (replaced_device_address or device_address, device_address):
+            is_known |= cache_coordinator.device_descriptions.has_address(interface_id=interface_id, address=address)
+            if (
+                device := self.device_registry.get_device(address=address)
+            ) is not None and device.interface_id == interface_id:
+                is_known = True
+                cache_coordinator.device_descriptions.remove_device(device=device)
+                cache_coordinator.paramset_descriptions.remove_device(device=device)
+                await self.remove_device(device=device)
+
+        # A device that was not known before is a new one, which may have to wait for the user
+        await self._add_new_devices(
+            interface_id=interface_id,
+            device_descriptions=device_descriptions,
+            source=SourceOfDeviceCreation.REFRESH if is_known else SourceOfDeviceCreation.NEW,
+        )
+
     async def _rename_new_device(
         self,
         *,
@@ -1506,7 +1622,7 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
         """Store device descriptions for delayed creation, scoped by interface."""
         for dev_desc in device_descriptions:
             device_address = dev_desc.get("PARENT") or dev_desc["ADDRESS"]
-            self._delayed_device_descriptions[interface_id][device_address].append(dev_desc)
+            self._delayed_device_descriptions[interface_id][device_address][dev_desc["ADDRESS"]] = dev_desc
 
 
 def _get_new_event_groups(*, new_devices: set[DeviceProtocol]) -> tuple[ChannelEventGroupProtocol, ...]:

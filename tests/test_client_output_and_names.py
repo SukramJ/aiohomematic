@@ -10,7 +10,13 @@ from pydantic import ValidationError
 import pytest
 
 from aiohomematic.central import CentralConfig
-from aiohomematic.client._rpc_errors import RpcContext, map_jsonrpc_error, map_xmlrpc_fault, sanitize_error_message
+from aiohomematic.client._rpc_errors import (
+    LoginRefused,
+    RpcContext,
+    map_jsonrpc_error,
+    map_xmlrpc_fault,
+    sanitize_error_message,
+)
 from aiohomematic.client.backends.ccu import CcuBackend
 from aiohomematic.const import HOSTNAME_PATTERN, IPV4_PATTERN, MAX_LOG_TEXT_LENGTH
 from aiohomematic.exceptions import AuthFailure, ClientException
@@ -124,13 +130,15 @@ class TestTexts:
             assert "\n" not in str(exc)
             assert len(str(exc)) < 2 * MAX_LOG_TEXT_LENGTH
 
-    def test_refused_login_is_an_auth_failure(self) -> None:
-        """Error 501 means refused credentials for a login only."""
+    def test_refused_login_is_not_an_auth_failure(self) -> None:
+        """Error 501 of a login has a type of its own and stays a ClientException."""
         error = {"code": 501, "message": "invalid credentials or too many sessions"}
         login = map_jsonrpc_error(error=error, ctx=RpcContext(protocol="json-rpc", method="Session.login"))
         other = map_jsonrpc_error(error=error, ctx=RpcContext(protocol="json-rpc", method="Room.getAll"))
-        assert isinstance(login, AuthFailure)
-        assert not isinstance(other, AuthFailure)
+        assert isinstance(login, LoginRefused)
+        assert isinstance(other, ClientException)
+        assert not isinstance(login, AuthFailure)
+        assert not isinstance(other, LoginRefused)
 
     @pytest.mark.parametrize(
         "message", ["Timeout at 12:34:56", "code: 500, message: internal error", "VCU1234567:1 LEVEL"]

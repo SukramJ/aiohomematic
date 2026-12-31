@@ -40,7 +40,7 @@ from pathlib import Path
 import re
 from ssl import SSLContext
 from typing import Any, Final, NamedTuple
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
 
 from aiohttp import (
     ClientConnectorCertificateError,
@@ -60,13 +60,14 @@ from aiohomematic import central as hmcu, compat, i18n
 from aiohomematic.async_support import Looper
 from aiohomematic.central.events import EventBus
 from aiohomematic.client import CircuitBreaker, CircuitBreakerConfig
-from aiohomematic.client._rpc_errors import RpcContext, map_jsonrpc_error, sanitize_error_message
+from aiohomematic.client._rpc_errors import LoginRefused, RpcContext, map_jsonrpc_error, sanitize_error_message
 from aiohomematic.client.circuit_breaker import is_critical_call
 from aiohomematic.compat import JSONDecodeError
 from aiohomematic.const import (
     ALWAYS_ENABLE_SYSVARS_BY_ID,
     DEFAULT_INCLUDE_INTERNAL_PROGRAMS,
     DEFAULT_INCLUDE_INTERNAL_SYSVARS,
+    DEFAULT_JSON_RPC_TLS_PORT,
     IGNORE_SYSVARS_BY_ID,
     ISO_8859_1,
     JSON_SESSION_AGE,
@@ -630,6 +631,9 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
         self._tls: Final = tls
         self._tls_context: Final[SSLContext | bool] = get_tls_context(verify_tls=verify_tls) if tls else False
         self._url: Final = f"{device_url}{PATH_JSON_RPC}"
+        # Address after a redirect of the backend to HTTPS. _url stays the name of the connection.
+        self._https_url: str | None = None
+        self._https_redirect_reported: bool = False
         self._script_cache: Final[dict[RegaScript, str]] = {}
         # Sysvar ids already reported with a declared-type/value mismatch, to log them only once.
         self._sysvar_type_mismatches: Final[set[str]] = set()
@@ -738,6 +742,11 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
             return False
         delta = datetime.now() - self._last_session_id_refresh
         return delta.seconds < JSON_SESSION_AGE
+
+    @property
+    def _request_url(self) -> str:
+        """Return the address for the next request."""
+        return self._https_url or self._url
 
     @property
     def is_activated(self) -> bool:
@@ -955,7 +964,7 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
 
         # Build download URL - CCU creates and serves backup via cp_security.cgi
         # Session ID must be wrapped in @ symbols: sid=@SESSION_ID@
-        download_url = f"{self._url.replace(PATH_JSON_RPC, '')}/config/cp_security.cgi?sid=@{self._session_id}@&action=create_backup"
+        download_url = f"{self._request_url.replace(PATH_JSON_RPC, '')}/config/cp_security.cgi?sid=@{self._session_id}@&action=create_backup"
 
         try:
             _LOGGER.debug("DOWNLOAD_BACKUP: Downloading backup from %s", download_url.partition("?")[0])
@@ -1017,7 +1026,7 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
             return False
 
         # CCU downloads firmware via /config/cp_maintenance.cgi with POST
-        upload_url = f"{self._url.replace(PATH_JSON_RPC, '')}/config/cp_maintenance.cgi"
+        upload_url = f"{self._request_url.replace(PATH_JSON_RPC, '')}/config/cp_maintenance.cgi"
 
         try:
             _LOGGER.debug("DOWNLOAD_FIRMWARE: Downloading firmware from %s", firmware_url)
@@ -2071,7 +2080,7 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
                 extra_params=params,
                 use_default_params=False,
             )
-        except AuthFailure:
+        except AuthFailure, LoginRefused:
             self._register_failed_login()
             raise
 
@@ -2142,7 +2151,6 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
 
             post_call = partial(
                 self._client_session.post,
-                url=self._url,
                 data=payload,
                 headers=headers,
                 timeout=ClientTimeout(total=TIMEOUT),
@@ -2151,11 +2159,16 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
             )
             # Limit all JSON-RPC requests to prevent CCU session overload
             async with self._http_session_semaphore:
-                response = await self._send_post(
-                    post_call=post_call,
+                send = partial(
+                    self._send_post,
                     method=method,
                     retry_on_disconnect=read_only_script or method in _RETRY_ON_DISCONNECT_METHODS,
                 )
+                url = self._request_url
+                response = await send(post_call=partial(post_call, url=url))
+                if response is not None and self._switch_to_https(source=url, response=response):
+                    response.release()
+                    response = await send(post_call=partial(post_call, url=self._request_url))
                 if response is None:
                     raise ClientException(i18n.tr(key="exception.client.json_post.no_response"))
 
@@ -2257,6 +2270,8 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
             ) from cccerr
         except ClientConnectorError as cceerr:
             self._mark_session_unverified()
+            # Start at the configured address again, in case HTTPS was switched off in the backend.
+            self._https_url = None
             self._circuit_breaker.record_failure()
             message = f"ClientConnectorError[{cceerr}]"
             # Log ERROR only on first occurrence, DEBUG for subsequent failures
@@ -2676,15 +2691,21 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
                 "id": 0,
             }
         )
+        post_call = partial(
+            self._client_session.post,
+            data=payload,
+            headers={"Content-Type": "application/json", "Content-Length": str(len(payload))},
+            timeout=ClientTimeout(total=http_timeout),
+            ssl=self._tls_context,
+            allow_redirects=False,
+        )
         try:
-            async with self._client_session.post(
-                url=self._url,
-                data=payload,
-                headers={"Content-Type": "application/json", "Content-Length": str(len(payload))},
-                timeout=ClientTimeout(total=http_timeout),
-                ssl=self._tls_context,
-                allow_redirects=False,
-            ) as response:
+            url = self._request_url
+            response = await post_call(url=url)
+            if self._switch_to_https(source=url, response=response):
+                response.release()
+                response = await post_call(url=self._request_url)
+            async with response:
                 if 300 <= response.status < 400:
                     raise ClientException(i18n.tr(key="exception.client.json_post.redirect", status=response.status))
                 if response.status != 200:
@@ -2852,6 +2873,49 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
                 raise
             _LOGGER.debug("POST: %s lost the connection (%s), sending it once more", method, err)
         return await asyncio.shield(post_call())
+
+    def _switch_to_https(self, *, source: str, response: ClientResponse) -> bool:
+        """
+        Use HTTPS from now on if the backend redirects to it, and return if it does.
+
+        The certificate is not checked then, because TLS is off in the configuration.
+        """
+        if (https_url := _get_https_redirect(source=source, response=response)) is None:
+            return False
+        self._https_url = https_url
+        if not self._https_redirect_reported:
+            self._https_redirect_reported = True
+            _LOGGER.warning(i18n.tr(key="log.client.json_rpc.https_redirect", url=self._url))
+        return True
+
+
+def _get_https_redirect(*, source: str, response: ClientResponse) -> str | None:
+    """
+    Return the target of a redirect that only changes the scheme from HTTP to HTTPS.
+
+    The CCU sends it if its HTTPS redirect is switched on. The method and the body are kept with the
+    status 307 and 308 only. The target must have the same host and the same path.
+    """
+    if response.status not in (307, 308) or not (location := response.headers.get("Location")):
+        return None
+    source_url = urlsplit(source)
+    try:
+        target = urlsplit(location)
+        port = target.port or DEFAULT_JSON_RPC_TLS_PORT
+    except ValueError:
+        return None
+    if (
+        source_url.scheme != "http"
+        or target.scheme != "https"
+        or not (host := target.hostname)
+        or host != source_url.hostname
+        or target.path != source_url.path
+        or target.username is not None
+        or target.password is not None
+        or target.query
+    ):
+        return None
+    return f"https://{f'[{host}]' if ':' in host else host}:{port}{source_url.path}"
 
 
 def _convert_value_changes(*, result: Any) -> SysvarValueChanges:

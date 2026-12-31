@@ -6,6 +6,8 @@ import asyncio
 import gzip
 import json
 import logging
+import ssl
+import subprocess
 import time
 from typing import Any
 
@@ -14,8 +16,9 @@ import pytest
 
 from aiohomematic import central as hmcu, compat
 from aiohomematic.client import AioJsonRpcAioHttpClient, CircuitState, json_rpc
+from aiohomematic.client._rpc_errors import exception_to_failure_reason
 from aiohomematic.client.json_rpc import _JsonKey, _JsonRpcMethod, _sanitize_json_control_chars
-from aiohomematic.const import Interface, RegaScript
+from aiohomematic.const import FailureReason, Interface, RegaScript
 from aiohomematic.exceptions import AuthFailure, ClientException, ValidationException
 from aiohomematic.store import cleanup_params_for_session, freeze_params
 from aiohomematic.support import cleanup_text_from_html_tags
@@ -57,6 +60,36 @@ def _client(session: ClientSession, *, url: str = "http://example", **kwargs: An
         client_session=session,
         **kwargs,
     )
+
+
+@pytest.fixture(scope="module")
+def server_certificate(tmp_path_factory: pytest.TempPathFactory) -> ssl.SSLContext:
+    """Return the TLS context of a server with a self-signed certificate."""
+    path = tmp_path_factory.mktemp("tls")
+    key, cert = path / "key.pem", path / "cert.pem"
+    subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "2",
+            "-subj",
+            "/CN=localhost",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    return context
 
 
 @pytest.fixture
@@ -303,6 +336,162 @@ class TestAnswers:
         assert reached == []
 
 
+class TestHttpsRedirect:
+    """Tests for a backend that redirects HTTP to HTTPS on the same host."""
+
+    @staticmethod
+    def _answer(*, log: list[str]) -> Any:
+        results = {"Session.login": _SESSION_ID, "ValueChange.subscribe": {"client": "x"}}
+
+        async def answer(request: web.Request) -> web.Response:
+            if request.method == "GET":
+                log.append("GET")
+                return web.Response(body=b"backup")
+            method = (await request.json())["method"]
+            log.append(method)
+            return web.json_response({"error": None, "result": results.get(method, "x")})
+
+        return answer
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "location"),
+        [
+            (308, "https://localhost:{port}{path}"),
+            (308, "http://127.0.0.1:{port}{path}"),
+            (308, "https://127.0.0.1:{port}/other"),
+            (308, "https://127.0.0.1:{port}{path}?a=b"),
+            (308, "https://user@127.0.0.1:{port}{path}"),
+            (308, "https://127.0.0.1:port{path}"),
+            (308, "{path}"),
+            (308, ""),
+            (301, "https://127.0.0.1:{port}{path}"),
+            (302, "https://127.0.0.1:{port}{path}"),
+            (303, "https://127.0.0.1:{port}{path}"),
+        ],
+    )
+    async def test_other_redirects_are_refused(
+        self, aiohttp_session: ClientSession, server_certificate: ssl.SSLContext, status: int, location: str
+    ) -> None:
+        """Another host, scheme, path or status is refused and the target sees no request."""
+        log: list[str] = []
+        answer = self._answer(log=log)
+        async with _server(post=answer, tls=server_certificate) as target:
+
+            async def redirect(request: web.Request) -> web.Response:
+                port = target.rpartition(":")[2]
+                return web.Response(status=status, headers={"Location": location.format(port=port, path=request.path)})
+
+            async with _server(post=redirect) as url:
+                client = _client(aiohttp_session, url=url)
+                with pytest.raises(ClientException, match="redirect"):
+                    await client._do_login()
+                _logged_in(client)
+                client._supported_methods = tuple(_JsonRpcMethod)
+                with pytest.raises(ClientException, match="redirect"):
+                    await client.subscribe_value_changes(max_wait_ms=1000, min_wait_ms=0)
+        assert log == []
+
+    @pytest.mark.asyncio
+    async def test_same_host_is_followed_once(
+        self,
+        aiohttp_session: ClientSession,
+        server_certificate: ssl.SSLContext,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The client changes to HTTPS, stays there and warns once."""
+        log: list[str] = []
+        plain: list[str] = []
+        answer = self._answer(log=log)
+        async with _server(get=answer, post=answer, tls=server_certificate) as target:
+
+            async def redirect(request: web.Request) -> web.Response:
+                plain.append(request.path)
+                return web.Response(status=308, headers={"Location": f"{target}{request.path}"})
+
+            async with _server(get=redirect, post=redirect) as url:
+                client = _client(aiohttp_session, url=url)
+                client._supported_methods = tuple(_JsonRpcMethod)
+                with caplog.at_level(logging.WARNING, logger="aiohomematic"):
+                    await client._login_or_renew()
+                    assert await client._do_post(session_id="s", method=_JsonRpcMethod.CCU_GET_AUTH_ENABLED)
+                    assert await client.subscribe_value_changes(max_wait_ms=1000, min_wait_ms=0) == "x"
+                    assert await client.download_backup() == b"backup"
+        assert len(plain) == 1
+        assert log == ["Session.login", "CCU.getAuthEnabled", "ValueChange.subscribe", "GET"]
+        own = [rec.getMessage() for rec in caplog.records if rec.name.startswith("aiohomematic")]
+        assert len(own) == 1
+        assert "https_redirect" in own[0] or "TLS" in own[0]
+
+    @pytest.mark.asyncio
+    async def test_second_redirect_is_refused(
+        self, aiohttp_session: ClientSession, server_certificate: ssl.SSLContext
+    ) -> None:
+        """A redirect of the HTTPS address is not followed."""
+        seen: list[str] = []
+
+        async def redirect(request: web.Request) -> web.Response:
+            seen.append(request.scheme)
+            return web.Response(status=308, headers={"Location": f"{targets[0]}{request.path}"})
+
+        targets: list[str] = []
+        async with _server(post=redirect, tls=server_certificate) as target, _server(post=redirect) as url:
+            targets.append(target)
+            client = _client(aiohttp_session, url=url)
+            with pytest.raises(ClientException, match="redirect"):
+                await client._do_login()
+        assert seen == ["http", "https"]
+
+    @pytest.mark.asyncio
+    async def test_simultaneous_requests_are_redirected(
+        self, aiohttp_session: ClientSession, server_certificate: ssl.SSLContext
+    ) -> None:
+        """Requests that meet the redirect at the same time all reach the HTTPS address."""
+        log: list[str] = []
+        both = asyncio.Barrier(2)
+        async with _server(post=self._answer(log=log), tls=server_certificate) as target:
+
+            async def redirect(request: web.Request) -> web.Response:
+                await both.wait()
+                return web.Response(status=308, headers={"Location": f"{target}{request.path}"})
+
+            async with _server(post=redirect) as url:
+                client = _client(aiohttp_session, url=url)
+                calls = [client._do_post(session_id="s", method=_JsonRpcMethod.CCU_GET_AUTH_ENABLED) for _ in range(2)]
+                await asyncio.gather(*calls)
+        assert log == ["CCU.getAuthEnabled"] * 2
+
+    @pytest.mark.asyncio
+    async def test_value_change_is_redirected(
+        self, aiohttp_session: ClientSession, server_certificate: ssl.SSLContext
+    ) -> None:
+        """A ValueChange request that meets the redirect first is sent to the HTTPS address."""
+        log: list[str] = []
+        async with _server(post=self._answer(log=log), tls=server_certificate) as target:
+
+            async def redirect(request: web.Request) -> web.Response:
+                return web.Response(status=307, headers={"Location": f"{target}{request.path}"})
+
+            async with _server(post=redirect) as url:
+                client = _client(aiohttp_session, url=url)
+                _logged_in(client)
+                client._supported_methods = tuple(_JsonRpcMethod)
+                assert await client.subscribe_value_changes(max_wait_ms=1000, min_wait_ms=0) == "x"
+        assert log == ["ValueChange.subscribe"]
+
+    @pytest.mark.asyncio
+    async def test_verified_connection_stays_verified(
+        self, aiohttp_session: ClientSession, server_certificate: ssl.SSLContext
+    ) -> None:
+        """A client with TLS and certificate check refuses a self-signed certificate."""
+        log: list[str] = []
+        async with _server(post=self._answer(log=log), tls=server_certificate) as target:
+            client = _client(aiohttp_session, url=target, tls=True, verify_tls=True)
+            with pytest.raises(ClientException):
+                await client._do_login()
+        assert log == []
+
+
 class TestLogin:
     """Tests for refused logins."""
 
@@ -324,7 +513,11 @@ class TestLogin:
         aiohttp_session: ClientSession,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """A login the CCU refuses with error 501 is an AuthFailure, and the next one waits."""
+        """
+        After a login the CCU refuses with error 501, the next one waits.
+
+        The error also means "too many sessions", so it is not reported as an AuthFailure.
+        """
         (srv, base_url) = mock_json_rpc_server
 
         async def refuse(params: dict[str, Any]) -> dict[str, Any]:
@@ -341,12 +534,12 @@ class TestLogin:
 
         client = _client(aiohttp_session, url=base_url)
         monkeypatch.setattr(json_rpc.asyncio, "sleep", sleep)
-        with pytest.raises(AuthFailure):
-            await client._do_login()
-        assert waited == []
-        with pytest.raises(AuthFailure):
-            await client._do_login()
-        assert len(waited) == 1
+        for expected_waits in (0, 1):
+            with pytest.raises(ClientException) as err:
+                await client._do_login()
+            assert not isinstance(err.value, AuthFailure)
+            assert exception_to_failure_reason(exc=err.value) == FailureReason.UNKNOWN
+            assert len(waited) == expected_waits
         assert client._failed_login_attempts == 2
 
     @pytest.mark.asyncio
@@ -511,7 +704,8 @@ def _logged_in(client: AioJsonRpcAioHttpClient) -> None:
 class _server:
     """Run a small HTTP server with one handler per HTTP method."""
 
-    def __init__(self, *, get: Any = None, post: Any = None) -> None:
+    def __init__(self, *, get: Any = None, post: Any = None, tls: ssl.SSLContext | None = None) -> None:
+        self._tls = tls
         self._app = web.Application()
         if get:
             self._app.router.add_get("/{path:.*}", get)
@@ -521,9 +715,9 @@ class _server:
 
     async def __aenter__(self) -> str:
         await self._runner.setup()
-        site = web.TCPSite(self._runner, host="127.0.0.1", port=0)
+        site = web.TCPSite(self._runner, host="127.0.0.1", port=0, ssl_context=self._tls)
         await site.start()
-        return f"http://127.0.0.1:{self._runner.addresses[0][1]}"
+        return f"{'https' if self._tls else 'http'}://127.0.0.1:{self._runner.addresses[0][1]}"
 
     async def __aexit__(self, *args: object) -> None:
         await self._runner.cleanup()

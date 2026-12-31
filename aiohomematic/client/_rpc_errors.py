@@ -70,6 +70,15 @@ _SENSITIVE_PATTERNS: Final[tuple[tuple[str, str], ...]] = (
 )
 
 
+class LoginRefused(ClientException):
+    """
+    The CCU refused a login.
+
+    The CCU gives the same answer for wrong credentials and for too many sessions. The second is
+    temporary, so this is no AuthFailure, which consumers treat as a reason to ask for credentials.
+    """
+
+
 def _redact_ipv6(match: re.Match[str]) -> str:  # kwonly: disable
     """Replace an IPv6 address, keep a text that only looks like one."""
     try:
@@ -152,12 +161,10 @@ def map_jsonrpc_error(*, error: Mapping[str, Any], ctx: RpcContext) -> Exception
     base_msg = f"{limit_log_text(text=message)} ({ctx.fmt()})"
 
     # Map common codes
-    if (
-        message.startswith("access denied")
-        or code in (401, -32001)
-        or (ctx.method == _LOGIN_METHOD and code == _LOGIN_REFUSED_CODE)
-    ):
+    if message.startswith("access denied") or code in (401, -32001):
         return AuthFailure(base_msg)
+    if ctx.method == _LOGIN_METHOD and code == _LOGIN_REFUSED_CODE:
+        return LoginRefused(base_msg)
     if "internal error" in message.lower() or code in (-32603, 500):
         return InternalBackendException(base_msg)
     # Generic client exception for others

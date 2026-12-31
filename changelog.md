@@ -10,6 +10,12 @@
 
 ### Changed
 
+- **Callbacks are tied to the registration.** The backend gets an id with a random part per central, and only callbacks
+  with this id are accepted. Interface ids and unique ids stay the same.
+- **`GET /health` answers with `status` and `started` only.**
+- **Unanswered pings mark the callback as dead**, also if other events arrive.
+- **The callback server refuses requests of a browser, compressed bodies and document types**, and limits batches, open
+  requests and waiting time.
 - **A command that is refused or not answered raises an exception.** `set_value` and `put_paramset` returned an empty
   set before, which looked like success. The displayed value returns to the previous one at once.
 - **The state of a lock, cover or binary sensor is `None` until it has been read**, instead of locked, closed or the
@@ -35,6 +41,9 @@
 
 ### Fixed
 
+- **A device is removed only when the backend no longer lists it**, and rebuilt only once its new descriptions are there.
+- **Callbacks about devices no longer hold up events.**
+- **With delayed device creation each new device is listed once**, and only if the backend has it.
 - **A cache entry with an invalid address no longer prevents the start.** A cache that cannot be used is rebuilt.
 - **Caches, recordings and exports can be read by their owner only**, from the moment they are created.
 - **Removing a central also deletes its recordings**, and no longer the files of a central with a similar name.

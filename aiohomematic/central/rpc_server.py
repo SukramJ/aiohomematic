@@ -364,8 +364,8 @@ class AsyncRPCFunctions:
 
     async def cancel_background_tasks(self) -> None:
         """Cancel all background tasks and wait for them to complete."""
-        tasks = self._background_tasks.union(*(queue.tasks for queue in self._device_task_queues.values()))
-        if not tasks:
+        queued = (queue.tasks for queue in self._device_task_queues.values())
+        if not (tasks := self._background_tasks.union(*queued)):
             return
 
         _LOGGER.debug("Cancelling %d background tasks", len(tasks))

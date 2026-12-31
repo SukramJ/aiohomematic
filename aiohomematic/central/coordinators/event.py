@@ -195,7 +195,8 @@ class EventCoordinator(
             interface_id,
             channel_address,
             parameter,
-            str(value),
+            # A text can be a code or the id of a registration
+            value if isinstance(value, bool | int | float) else "***",
         )
 
         if not self._client_provider.has_client(interface_id=interface_id):

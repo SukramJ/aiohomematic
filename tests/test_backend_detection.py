@@ -525,10 +525,6 @@ class TestDetectBackend:
             ):
                 await detect_backend(config=DetectionConfig(host="192.168.1.100", username="admin", password="x"))
 
-    def test_password_is_not_in_the_representation(self) -> None:
-        """Test that the representation of the configuration has no password."""
-        assert "s3cret" not in repr(DetectionConfig(host="192.168.1.100", username="admin", password="s3cret"))
-
     @pytest.mark.asyncio
     async def test_detect_ccu_backend(self) -> None:
         """Test detection of CCU backend with multiple interfaces."""
@@ -641,6 +637,10 @@ class TestDetectBackend:
         assert result.available_interfaces == (Interface.BIDCOS_RF,)
         assert result.version == "Homegear 0.8.0"
         assert result.auth_enabled is None
+
+    def test_password_is_not_in_the_representation(self) -> None:
+        """Test that the representation of the configuration has no password."""
+        assert "s3cret" not in repr(DetectionConfig(host="192.168.1.100", username="admin", password="s3cret"))
 
 
 class TestBackendDetectionResult:

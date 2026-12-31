@@ -1465,8 +1465,7 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
         The descriptions are fetched first. Without an answer everything stays as it is.
         """
         interface_id = client.interface_id
-        device_descriptions = await client.get_all_device_descriptions(device_address=device_address)
-        if not device_descriptions:
+        if not (device_descriptions := await client.get_all_device_descriptions(device_address=device_address)):
             _LOGGER.warning(  # i18n-log: ignore
                 "RELOAD_DEVICE: No description of %s from %s, keeping the current state", device_address, interface_id
             )

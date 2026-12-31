@@ -14,6 +14,7 @@ from xmlrpc.client import Fault as XmlRpcFault
 import pytest
 
 from aiohomematic.client import CommandPriority, CommandThrottle, RequestCoalescer
+from aiohomematic.client.circuit_breaker import is_critical_call
 from aiohomematic.const import ParamsetKey
 from aiohomematic.exceptions import BaseHomematicException, ClientException
 from aiohomematic.model.hub import GenericSysvarDataPoint
@@ -417,3 +418,38 @@ class TestCoalescerCancellation:
         release.set()
         assert await asyncio.wait_for(asyncio.gather(first, third), timeout=1) == [1, 1]
         assert second.cancelled()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("priority", [CommandPriority.CRITICAL, CommandPriority.HIGH])
+async def test_only_critical_commands_are_marked_for_the_circuit_breaker(priority: CommandPriority) -> None:
+    """Test that a critical command, and no other, may pass an open circuit breaker."""
+    seen: list[bool] = []
+
+    class _Backend(_FakeBackend):
+        """Backend that notes whether a call is critical."""
+
+        async def put_paramset(self, **kwargs: Any) -> None:
+            seen.append(is_critical_call())
+
+        async def set_value(self, **kwargs: Any) -> None:
+            seen.append(is_critical_call())
+
+    client = _create_interface_client(central=_FakeCentral(), backend=_Backend())
+    await client.set_value(
+        channel_address="VCU0000001:1",
+        paramset_key=ParamsetKey.VALUES,
+        parameter="STATE",
+        value=True,
+        wait_for_callback=None,
+        priority=priority,
+    )
+    await client.put_paramset(
+        channel_address="VCU0000001:1",
+        paramset_key_or_link_address=ParamsetKey.VALUES,
+        values={"STATE": True, "ON_TIME": 1.0},
+        wait_for_callback=None,
+        priority=priority,
+    )
+    assert seen == [priority == CommandPriority.CRITICAL] * 2
+    assert is_critical_call() is False

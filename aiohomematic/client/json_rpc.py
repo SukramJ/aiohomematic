@@ -1889,7 +1889,7 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
                 _LOGGER.error(
                     i18n.tr(
                         key="log.client.json_rpc.set_system_variable.value_contains_html",
-                        value=limit_log_text(text=value),
+                        name=legacy_name,
                     )
                 )
             response = await self._post_script(script_name=RegaScript.SET_SYSTEM_VARIABLE, extra_params=params)

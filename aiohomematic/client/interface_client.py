@@ -24,7 +24,7 @@ from aiohomematic.central.events import ClientStateChangedEvent, SystemStatusCha
 from aiohomematic.client._rpc_errors import exception_to_failure_reason
 from aiohomematic.client.backends.capabilities import BackendCapabilities
 from aiohomematic.client.backends.protocol import BackendOperationsProtocol
-from aiohomematic.client.circuit_breaker import CircuitBreaker
+from aiohomematic.client.circuit_breaker import CircuitBreaker, critical_call
 from aiohomematic.client.command_retry import CommandRetryHandler, PendingCommand
 from aiohomematic.client.command_throttle import CommandPriority, CommandThrottle
 from aiohomematic.client.config import InterfaceConfig
@@ -1029,12 +1029,13 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
 
             try:
                 # Execute with retry (or directly if disabled)
-                await self._command_retry_handler.execute_with_retry(
-                    operation=_do_put_paramset,
-                    dpk=dpk,
-                    retry=retry,
-                    command=command,
-                )
+                with critical_call(active=priority == CommandPriority.CRITICAL):
+                    await self._command_retry_handler.execute_with_retry(
+                        operation=_do_put_paramset,
+                        dpk=dpk,
+                        retry=retry,
+                        command=command,
+                    )
             finally:
                 self._command_retry_handler.release_command(command=command)
                 if not is_link_call:
@@ -1329,12 +1330,13 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
 
             try:
                 # Execute with retry (or directly if disabled)
-                await self._command_retry_handler.execute_with_retry(
-                    operation=_do_set_value,
-                    dpk=dpk,
-                    retry=retry,
-                    command=command,
-                )
+                with critical_call(active=priority == CommandPriority.CRITICAL):
+                    await self._command_retry_handler.execute_with_retry(
+                        operation=_do_set_value,
+                        dpk=dpk,
+                        retry=retry,
+                        command=command,
+                    )
             finally:
                 self._command_retry_handler.release_command(command=command)
                 self._clear_in_flight_value(dpk=dpk, value=checked_value)

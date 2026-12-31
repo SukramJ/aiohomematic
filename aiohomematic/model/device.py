@@ -48,8 +48,7 @@ from datetime import datetime
 from functools import partial
 import logging
 from pathlib import Path
-import secrets
-from typing import Any, Final, cast
+from typing import Any, BinaryIO, Final, cast
 import zipfile
 
 from aiohomematic import ccu_translations, compat, i18n
@@ -147,7 +146,8 @@ from aiohomematic.model.support import (
 from aiohomematic.model.update import DpUpdate
 from aiohomematic.property_decorators import DelegatedProperty, hm_property
 from aiohomematic.support import CacheEntry, extract_exc_args, get_rx_modes
-from aiohomematic.support.address import get_channel_address, get_channel_no
+from aiohomematic.support.address import AddressRandomizer, get_channel_address, get_channel_no
+from aiohomematic.support.file_ops import create_safe_file_name, write_file_atomic
 from aiohomematic.support.mixins import LogContextMixin
 from aiohomematic.type_aliases import (
     DeviceUpdatedHandler,
@@ -2127,7 +2127,8 @@ class _DefinitionExporter:
     Export device and paramset descriptions for diagnostics.
 
     This internal utility class exports device definitions to JSON files for
-    debugging and issue reporting. Device addresses are anonymized before export.
+    debugging and issue reporting. Only the fields in ``_EXPORT_FIELDS`` are exported, and
+    every address in them is replaced by a random one, one-to-one within an export.
 
     Internal use only
     -----------------
@@ -2136,16 +2137,25 @@ class _DefinitionExporter:
 
     Output files
     ------------
-    - ``{storage_dir}/device_descriptions/{model}.json`` - Device descriptions
-    - ``{storage_dir}/paramset_descriptions/{model}.json`` - Paramset descriptions
+    ``{storage_dir}/{model}.zip`` with
+
+    - ``device_descriptions/{model}.json`` - Device descriptions
+    - ``paramset_descriptions/{model}.json`` - Paramset descriptions
+
+    Characters of the model that are not safe in a file name are replaced.
     """
 
+    # Fields of DeviceDescription without INTERFACE (address of the gateway) and RF_ADDRESS.
+    # Fields unknown to the library are not exported, because they can hold an address as well.
+    _EXPORT_FIELDS: Final = frozenset(DeviceDescription.__annotations__) - {"INTERFACE", "RF_ADDRESS"}
+    _ADDRESS_FIELDS: Final = frozenset({"ADDRESS", "CHILDREN", "GROUP", "PARENT", "TEAM", "TEAM_CHANNELS"})
+
     __slots__ = (
+        "_address_randomizer",
         "_client",
         "_device_address",
         "_device_description_provider",
         "_interface_id",
-        "_random_id",
         "_storage_directory",
         "_task_scheduler",
     )
@@ -2158,7 +2168,7 @@ class _DefinitionExporter:
         self._storage_directory: Final = device.config_provider.config.storage_directory
         self._interface_id: Final = device.interface_id
         self._device_address: Final = device.address
-        self._random_id: Final[str] = f"VCU{secrets.randbelow(9000000) + 1000000}"
+        self._address_randomizer: Final = AddressRandomizer(prefix="VCU")
 
     @inspector(scope=ServiceScope.INTERNAL)
     async def export_data(self) -> None:
@@ -2171,26 +2181,18 @@ class _DefinitionExporter:
         paramset_descriptions: dict[
             str, dict[ParamsetKey, dict[str, ParameterData]]
         ] = await self._client.get_all_paramset_descriptions(device_descriptions=tuple(device_descriptions.values()))
-        model = device_descriptions[self._device_address]["TYPE"]
+        model = create_safe_file_name(name=device_descriptions[self._device_address]["TYPE"])
 
         # anonymize device_descriptions (list format of godevccu's device_descriptions files)
-        anonymize_device_descriptions: list[DeviceDescription] = []
-        for device_description in device_descriptions.values():
-            new_device_description: DeviceDescription = device_description.copy()
-            new_address = self._anonymize_address(address=new_device_description["ADDRESS"])
-            new_device_description["ADDRESS"] = new_address
-            if new_device_description.get("PARENT"):
-                new_device_description["PARENT"] = new_address.split(ADDRESS_SEPARATOR, maxsplit=1)[0]
-            elif new_device_description.get("CHILDREN"):
-                new_device_description["CHILDREN"] = [
-                    self._anonymize_address(address=a) for a in new_device_description["CHILDREN"]
-                ]
-            anonymize_device_descriptions.append(new_device_description)
+        anonymize_device_descriptions = [
+            self._anonymize_device_description(device_description=device_description)
+            for device_description in device_descriptions.values()
+        ]
 
         # anonymize paramset_descriptions
         anonymize_paramset_descriptions: dict[str, dict[ParamsetKey, dict[str, ParameterData]]] = {}
         for address, paramset_description in paramset_descriptions.items():
-            anonymize_paramset_descriptions[self._anonymize_address(address=address)] = paramset_description
+            anonymize_paramset_descriptions[self._address_randomizer.replace(address=address)] = paramset_description
 
         # Write single ZIP file with subdirectories
         if self._task_scheduler:
@@ -2211,11 +2213,22 @@ class _DefinitionExporter:
                 paramset_descriptions=anonymize_paramset_descriptions,
             )
 
-    def _anonymize_address(self, *, address: str) -> str:
-        """Anonymize device address with random ID."""
-        address_parts = address.split(ADDRESS_SEPARATOR)
-        address_parts[0] = self._random_id
-        return ADDRESS_SEPARATOR.join(address_parts)
+    def _anonymize_device_description(self, *, device_description: DeviceDescription) -> DeviceDescription:
+        """Return the exported fields of a device description with all addresses replaced."""
+        result: dict[str, Any] = {}
+        for key, value in device_description.items():
+            if key not in self._EXPORT_FIELDS:
+                continue
+            if key in self._ADDRESS_FIELDS:
+                if isinstance(value, str):
+                    result[key] = self._address_randomizer.replace(address=value)
+                elif isinstance(value, (list, tuple)):
+                    result[key] = [self._address_randomizer.replace(address=address) for address in value]
+                else:
+                    result[key] = None
+            else:
+                result[key] = value
+        return cast(DeviceDescription, result)
 
     def _write_export_zip(
         self,
@@ -2228,17 +2241,15 @@ class _DefinitionExporter:
         # Ensure directory exists
         Path(self._storage_directory).mkdir(mode=0o700, exist_ok=True, parents=True)
 
-        zip_path = Path(self._storage_directory) / f"{model}.zip"
-        temp_path = zip_path.with_name(f"{zip_path.name}.tmp")
-
         # Serialize JSON with formatting
         opts = compat.OPT_INDENT_2 | compat.OPT_NON_STR_KEYS
         device_json = compat.dumps(obj=device_descriptions, option=opts)
         paramset_json = compat.dumps(obj=paramset_descriptions, option=opts)
 
-        # Write ZIP with subdirectories
-        with zipfile.ZipFile(temp_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(f"{DEVICE_DESCRIPTIONS_ZIP_DIR}/{model}.json", device_json)
-            zf.writestr(f"{PARAMSET_DESCRIPTIONS_ZIP_DIR}/{model}.json", paramset_json)
+        def write(file: BinaryIO) -> None:
+            """Write the ZIP with subdirectories."""
+            with zipfile.ZipFile(file, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(f"{DEVICE_DESCRIPTIONS_ZIP_DIR}/{model}.json", device_json)
+                zf.writestr(f"{PARAMSET_DESCRIPTIONS_ZIP_DIR}/{model}.json", paramset_json)
 
-        temp_path.replace(zip_path)
+        write_file_atomic(path=Path(self._storage_directory) / f"{model}.zip", write_func=write)

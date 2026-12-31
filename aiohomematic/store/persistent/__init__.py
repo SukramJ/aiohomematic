@@ -32,8 +32,11 @@ Public API
 """
 
 import asyncio
+import glob
 import logging
 from typing import Final
+
+from slugify import slugify
 
 from aiohomematic.async_support import loop_check
 from aiohomematic.const import SUB_DIRECTORY_CACHE, SUB_DIRECTORY_SESSION
@@ -42,9 +45,13 @@ from aiohomematic.store.persistent.device import DeviceDescriptionRegistry
 from aiohomematic.store.persistent.incident import IncidentStore
 from aiohomematic.store.persistent.paramset import ParamsetDescriptionRegistry
 from aiohomematic.store.persistent.session import SessionRecorder
+from aiohomematic.store.storage import STORAGE_FILE_SUFFIXES
 from aiohomematic.support.file_ops import delete_file
 
 _LOGGER: Final = logging.getLogger(__name__)
+
+# Follows the central name in the names of all cache files and recordings (see FILE_* in const).
+_FILE_NAME_INFIX: Final = "_homematic_"
 
 __all__ = [
     # Registries
@@ -61,9 +68,16 @@ __all__ = [
 
 @loop_check
 def cleanup_files(*, central_name: str, storage_directory: str) -> None:
-    """Clean up the used files."""
+    """Delete the cache files and session recordings of a central."""
     loop = asyncio.get_running_loop()
-    cache_dir = get_file_path(storage_directory=storage_directory, sub_directory=SUB_DIRECTORY_CACHE)
-    loop.run_in_executor(None, delete_file, cache_dir, f"{central_name}*.json".lower())  # type: ignore[unused-awaitable]  # fire-and-forget cleanup
-    session_dir = get_file_path(storage_directory=storage_directory, sub_directory=SUB_DIRECTORY_SESSION)
-    loop.run_in_executor(None, delete_file, session_dir, f"{central_name}*.json".lower())  # type: ignore[unused-awaitable]
+    # The slug is what the files are named after. The lower case name covers files of older versions.
+    names = {slugify(central_name), central_name.lower()} - {""}
+    # The name of a recording has the central name twice (added by the recorder and by the factory).
+    prefixes = [prefix for name in names for prefix in (name, f"{name}_{name}")]
+    for sub_directory in (SUB_DIRECTORY_CACHE, SUB_DIRECTORY_SESSION):
+        directory = get_file_path(storage_directory=storage_directory, sub_directory=sub_directory)
+        for prefix in prefixes:
+            for suffix in STORAGE_FILE_SUFFIXES:
+                loop.run_in_executor(  # type: ignore[unused-awaitable]  # fire-and-forget cleanup
+                    None, delete_file, directory, f"{glob.escape(prefix)}{_FILE_NAME_INFIX}*{suffix}"
+                )

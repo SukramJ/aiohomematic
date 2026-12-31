@@ -9,6 +9,7 @@ import pytest
 
 from aiohomematic.client import CommandPriority
 from aiohomematic.const import DataPointCategory, DataPointUsage, ParamsetKey
+from aiohomematic.exceptions import ValidationException
 from aiohomematic.model.generic import DpActionFloat, DpActionInteger
 
 # VCU0000121 = HM-LC-Dim1L-Pl (dimmer with write-only FLOAT params ON_TIME, RAMP_TIME)
@@ -222,5 +223,6 @@ class TestDpActionInteger:
         )
         call_count = len(mock_client.method_calls)
         # Value outside range (max=255) should be rejected (no RPC call made)
-        await action_int.send_value(value=999)
+        with pytest.raises(ValidationException):
+            await action_int.send_value(value=999)
         assert len(mock_client.method_calls) == call_count

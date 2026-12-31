@@ -8,6 +8,7 @@ from typing import cast
 import pytest
 
 from aiohomematic.const import DataPointUsage
+from aiohomematic.exceptions import ValidationException
 from aiohomematic.model.generic import DpBinarySensor
 from aiohomematic.model.hub import SysvarDpBinarySensor
 from aiohomematic_test_support import const
@@ -60,7 +61,8 @@ class TestGenericBinarySensor:
         assert binary_sensor.value is None
 
         call_count = len(mock_client.method_calls)
-        await binary_sensor.send_value(value=True)
+        with pytest.raises(ValidationException):
+            await binary_sensor.send_value(value=True)
         assert call_count == len(mock_client.method_calls)
 
 

@@ -6,6 +6,7 @@
 
 - **`script/anonymize_session.py`** replaces addresses, names, serials, hosts and texts in an existing session
   recording. With `--neutral-values` it also sets reported values and settings to the defaults of their parameters.
+- **`DetectionConfig.allow_unencrypted`** (default: on). Without it the detection of a backend uses the TLS ports only.
 - **A security policy** (`SECURITY.md`) and an audit profile (`notes/security/audit-profile.md`).
 
 ### Changed
@@ -18,6 +19,11 @@
   requests and waiting time.
 - **A command that is refused or not answered raises an exception.** `set_value` and `put_paramset` returned an empty
   set before, which looked like success. The displayed value returns to the previous one at once.
+- **A value that a parameter or a system variable does not accept raises a `ValidationException`**, as does writing a
+  parameter that cannot be written. It was only logged before.
+- **Commands that open a door are not repeated**: unlock and open of a lock, open and ventilation of a garage door. A
+  repetition could open the door minutes later, when the connection is back.
+- **A lock or garage door that reports an unknown state has the state `None`**, instead of unlocked or open.
 - **The state of a lock, cover or binary sensor is `None` until it has been read**, instead of locked, closed or the
   default of the parameter. The same applies to a value that does not fit the type of its parameter.
 - **A newer command ends the repetition of older ones for the same function of a channel.** An opposite command is sent
@@ -50,6 +56,7 @@
 - **A cancelled request no longer fails the requests that wait for the same answer.**
 - **Session ids, passwords and written values are kept out of logs, incidents and recordings.**
 - **An HTTP error is reported also while a connection issue is known.**
+- **The mode of a garage door no longer shows the last command** after the door has arrived and moves again.
 
 # Version 2026.12.16 (2026-12-30)
 

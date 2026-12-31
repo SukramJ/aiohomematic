@@ -10,7 +10,7 @@ Public API of this module is defined by __all__.
 """
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import errno
 import logging
 from typing import Final
@@ -66,6 +66,8 @@ class DetectionConfig:
     request_timeout: float = DEFAULT_TIMEOUT_CONFIG.backend_detection_request
     total_timeout: float = DEFAULT_TIMEOUT_CONFIG.backend_detection_total
     verify_tls: bool = False
+    # Without this the ports without TLS are not contacted at all.
+    allow_unencrypted: bool = True
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -109,13 +111,10 @@ async def detect_backend(
     """
     # Apply timeout_config if provided
     if timeout_config is not None:
-        effective_config = DetectionConfig(
-            host=config.host,
-            username=config.username,
-            password=config.password,
+        effective_config = replace(
+            config,
             request_timeout=timeout_config.backend_detection_request,
             total_timeout=timeout_config.backend_detection_total,
-            verify_tls=config.verify_tls,
         )
     else:
         effective_config = config
@@ -219,7 +218,8 @@ async def _probe_all_ports(*, config: DetectionConfig) -> tuple[Interface, int, 
     Probe the XML-RPC ports and return the first that answers as (interface, port, tls, version).
 
     The TLS ports come first, all at once. The ports without TLS are only used if none of them
-    answers; there, the credentials are sent only if the backend asks for them.
+    answers and the configuration allows it; there, the credentials are sent only if the backend
+    asks for them.
 
     Raises:
         AuthFailure: If authentication fails with the provided credentials.
@@ -238,6 +238,9 @@ async def _probe_all_ports(*, config: DetectionConfig) -> tuple[Interface, int, 
         # A timeout of a TLS port does not end the detection: a firewall may drop just these ports.
         if isinstance(result, str):
             return interface, ports[1], True, result
+
+    if not config.allow_unencrypted:
+        return None
 
     for interface, ports in _XML_RPC_PORTS:
         try:

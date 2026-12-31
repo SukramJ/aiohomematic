@@ -10,6 +10,7 @@ import pytest
 
 from aiohomematic.client import CommandPriority
 from aiohomematic.const import DataPointUsage, ParamsetKey
+from aiohomematic.exceptions import ValidationException
 from aiohomematic.model.generic import DpFloat, DpInteger
 from aiohomematic.model.hub import SysvarDpNumber
 from aiohomematic_test_support import const
@@ -111,11 +112,13 @@ class TestGenericNumber:
         )
         assert efloat.value == 0.5
         # do not write. value above max
-        await efloat.send_value(value=45.0)
+        with pytest.raises(ValidationException):
+            await efloat.send_value(value=45.0)
         assert efloat.value == 0.5
 
         call_count = len(mock_client.method_calls)
-        await efloat.send_value(value=45.0)
+        with pytest.raises(ValidationException):
+            await efloat.send_value(value=45.0)
         assert call_count == len(mock_client.method_calls)
 
     @pytest.mark.asyncio
@@ -172,7 +175,8 @@ class TestGenericNumber:
             interface_id=const.INTERFACE_ID, channel_address="VCU4984404:1", parameter="SET_POINT_MODE", value=2
         )
         assert einteger.value == 2
-        await einteger.send_value(value=6)
+        with pytest.raises(ValidationException):
+            await einteger.send_value(value=6)
         assert mock_client.method_calls[-1] != call.set_value(
             channel_address="VCU4984404:1",
             paramset_key=ParamsetKey.VALUES,
@@ -185,7 +189,8 @@ class TestGenericNumber:
         assert einteger.value == 2
 
         call_count = len(mock_client.method_calls)
-        await einteger.send_value(value=6)
+        with pytest.raises(ValidationException):
+            await einteger.send_value(value=6)
         assert call_count == len(mock_client.method_calls)
 
 
@@ -225,7 +230,8 @@ class TestSysvarNumber:
         assert mock_client.method_calls[-1] == call.set_system_variable(legacy_name="float_ext", value=23.0)
         assert enumber.value == 23.0
 
-        await enumber.send_variable(value=35.0)
+        with pytest.raises(ValidationException):
+            await enumber.send_variable(value=35.0)
         # value over max won't change value
         assert enumber.value == 23.0
 

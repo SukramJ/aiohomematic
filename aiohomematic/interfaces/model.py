@@ -779,6 +779,7 @@ class GenericDataPointProtocol[ParameterT](BaseParameterDataPointProtocol[Parame
         collector: Any | None = None,
         collector_order: int = 50,
         do_validate: bool = True,
+        retry: bool | None = None,
     ) -> set[DP_KEY_VALUE]:
         """Send value to CCU or use collector if set."""
 

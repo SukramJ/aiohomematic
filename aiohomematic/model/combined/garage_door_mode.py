@@ -6,7 +6,7 @@ Combined garage door mode data point.
 Public API of this module is defined by __all__.
 """
 
-from typing import Final, cast
+from typing import Any, Final, cast, override
 
 from aiohomematic import i18n
 from aiohomematic.const import (
@@ -24,7 +24,13 @@ from aiohomematic.model.combined.data_point import CombinedDataPoint
 from aiohomematic.model.data_point import CallParameterCollector
 from aiohomematic.model.generic import DpDummy
 
-__all__ = ["CombinedDpGarageDoorMode"]
+__all__ = ["OPENING_DOOR_COMMANDS", "CombinedDpGarageDoorMode"]
+
+# Commands that open the door. They are sent once: repeated after a connection is back,
+# they would open it when nobody expects it any more.
+OPENING_DOOR_COMMANDS: Final[frozenset[GarageDoorCommand]] = frozenset(
+    {GarageDoorCommand.OPEN, GarageDoorCommand.PARTIAL_OPEN}
+)
 
 # Map the read-side door state to the write-side door command. The garage door
 # reports its discrete states via DOOR_STATE, but commands are issued through
@@ -59,7 +65,7 @@ class CombinedDpGarageDoorMode(CombinedDataPoint[str | None], CombinedDataPointP
     homematicip_local picks it up via `values`/`value`/`send_value`.
     """
 
-    __slots__ = ("_door_command_dp", "_door_state_dp")
+    __slots__ = ("_door_command_dp", "_door_state_at_command", "_door_state_dp")
 
     _category = DataPointCategory.SELECT
 
@@ -89,6 +95,7 @@ class CombinedDpGarageDoorMode(CombinedDataPoint[str | None], CombinedDataPointP
         self._data_points[door_command_field] = door_command_dp
 
         # Subscribe to underlying DPs (state changes refresh the select).
+        self._door_state_at_command: GarageDoorState | str | None = None
         self._subscribe_to_data_point(data_point=door_state_dp)
         self._subscribe_to_data_point(data_point=door_command_dp)
 
@@ -134,7 +141,17 @@ class CombinedDpGarageDoorMode(CombinedDataPoint[str | None], CombinedDataPointP
             return
         old_value = self._current_value
         self._current_value = state
+        self._door_state_at_command = self._door_state_dp.value
         self.publish_data_point_updated_event(old_value=old_value, new_value=state)
+
+    @override
+    def publish_data_point_updated_event(self, *, old_value: Any = None, new_value: Any = None) -> None:
+        """Forget the commanded mode once the door has moved and reported a position, then publish the update."""
+        if (door_state := self._door_state_dp.value) not in _DOOR_STATE_TO_COMMAND:
+            self._door_state_at_command = None
+        elif door_state != self._door_state_at_command:
+            self._current_value = None
+        super().publish_data_point_updated_event(old_value=old_value, new_value=new_value)
 
     async def send_default(self, *, collector: CallParameterCollector | None = None) -> None:
         """Send default values. The garage door has no meaningful default command."""
@@ -166,5 +183,7 @@ class CombinedDpGarageDoorMode(CombinedDataPoint[str | None], CombinedDataPointP
                     unique_id=self.unique_id,
                 )
             )
-        await self._door_command_dp.send_value(value=command, collector=collector)
+        await self._door_command_dp.send_value(
+            value=command, collector=collector, retry=False if command in OPENING_DOOR_COMMANDS else None
+        )
         self.note_command(command=command)

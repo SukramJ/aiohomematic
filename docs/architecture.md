@@ -186,7 +186,7 @@ Legend: `x` = depends on (reads from or delegates to), `-` = no dependency.
 
 ## Event handling and data point updates
 
-1. The backend pushes events to the local XML-RPC callback server (Central's xml_rpc_server). Each event carries interface_id, channel_address, parameter, and value.
+1. The backend pushes events to the local XML-RPC callback server (Central's xml_rpc_server). Each event carries the callback id of the registration (translated to interface_id by the server), channel_address, parameter, and value.
 2. EventCoordinator.data_point_event(interface_id, channel_address, parameter, value) is invoked via decorators wiring. It looks up the target DataPoint by channel+parameter.
 3. The DataPoint's internal state is updated; events are published to subscribers via EventBus. Central updates last event timestamps and connection health.
 4. If events indicate new devices or configuration changes, Central may trigger scans to fetch updated descriptions and update the model accordingly.

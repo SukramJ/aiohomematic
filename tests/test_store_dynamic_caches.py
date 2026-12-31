@@ -11,6 +11,7 @@ coverage without touching production logic. It covers:
 
 import asyncio
 from datetime import datetime, timedelta
+import hashlib
 import time
 from typing import Any
 
@@ -30,6 +31,7 @@ from aiohomematic.const import (
     PingPongMismatchType,
 )
 from aiohomematic.store.dynamic import CentralDataCache, CommandTracker, PingPongTracker
+from aiohomematic.store.dynamic.ping_pong import create_ping_token, is_ping_token
 
 
 def get_ping_pong_info(
@@ -154,6 +156,11 @@ class TestCommandTracker:
         assert tracker.get_last_value_send(dpk=dpk_to_remove, max_age=3600) is None
 
 
+def _token(*, name: str) -> str:
+    """Return a valid ping token for a name."""
+    return f"01.01.2026 12:00:00.000000'-{hashlib.sha256(name.encode()).hexdigest()[:16]}"
+
+
 class TestPingPongTracker:
     """Test PingPongTracker functionality."""
 
@@ -165,8 +172,8 @@ class TestPingPongTracker:
         )
 
         with freeze_time("2020-01-01 12:00:00"):
-            ts_old = str(datetime.now() - timedelta(seconds=5))
-            ts_new = str(datetime.now())
+            ts_old = create_ping_token(timestamp=datetime.now() - timedelta(seconds=5))
+            ts_new = create_ping_token(timestamp=datetime.now())
 
         # Add old and new for both sets using public methods
         ppc.handle_send_ping(ping_token=ts_old)
@@ -175,7 +182,9 @@ class TestPingPongTracker:
         ppc._pending.seen_at[ts_old] = time.monotonic() - 5  # test-only direct dict access
 
         # Add an unknown pong to populate the set, then inject an old one and mark it old
-        ppc.handle_received_pong(pong_token=str(datetime.now() + timedelta(seconds=999)))  # unknown (fresh)
+        ppc.handle_received_pong(
+            pong_token=create_ping_token(timestamp=datetime.now() + timedelta(seconds=999))
+        )  # unknown (fresh)
         ppc._unknown.tokens.add(ts_old)  # test-only direct set access
         ppc._unknown.seen_at[ts_old] = time.monotonic() - 5  # simulate age for TTL expiry
 
@@ -197,8 +206,10 @@ class TestPingPongTracker:
         )
 
         # Create some state and cause a high pending condition to ensure internal flags may be set
-        ppc.handle_send_ping(ping_token=str(datetime.now()))
-        ppc.handle_send_ping(ping_token=str(datetime.now() + timedelta(seconds=1)))  # now count=2 (> delta)
+        ppc.handle_send_ping(ping_token=create_ping_token(timestamp=datetime.now()))
+        ppc.handle_send_ping(
+            ping_token=create_ping_token(timestamp=datetime.now() + timedelta(seconds=1))
+        )  # now count=2 (> delta)
         events_before_clear = len(central.events)
 
         # Clear should reset internal sets and flags
@@ -207,8 +218,26 @@ class TestPingPongTracker:
         assert len(ppc._unknown) == 0
 
         # After clear, sending a single ping (count=1) should not emit an event (still low and odd count)
-        ppc.handle_send_ping(ping_token=str(datetime.now() + timedelta(seconds=2)))
+        ppc.handle_send_ping(ping_token=create_ping_token(timestamp=datetime.now() + timedelta(seconds=2)))
         assert len(central.events) == events_before_clear
+
+    async def test_pingpongcache_ignores_invalid_tokens(self) -> None:
+        """A PONG without a valid token is neither stored nor scheduled for a retry."""
+        ppc = PingPongTracker(
+            event_bus_provider=CentralStub(),
+            central_info=CentralStub(),
+            interface_id="ifI",
+            allowed_delta=1,
+            ttl=60,
+        )
+        valid = create_ping_token(timestamp=datetime.now())
+        assert is_ping_token(token=valid)
+        assert valid != create_ping_token(timestamp=datetime.now())
+        for token in ("", "x", "x" * 5000, f"{valid}\n", valid[:-1], "31.12.2026 10:00:00.000000'"):
+            assert not ppc.handle_received_pong(pong_token=token)
+        assert len(ppc._unknown) == 0
+        assert not ppc._retry_at
+        assert not ppc.journal.get_recent_events(limit=10)
 
     def test_pingpongcache_journal_clear_resets_journal(self) -> None:
         """Verify clear() also clears the Journal."""
@@ -222,8 +251,8 @@ class TestPingPongTracker:
         )
 
         # Add some events
-        ppc.handle_send_ping(ping_token="ping-1")
-        ppc.handle_received_pong(pong_token="ping-1")
+        ppc.handle_send_ping(ping_token=_token(name="ping-1"))
+        ppc.handle_received_pong(pong_token=_token(name="ping-1"))
 
         assert len(ppc.journal.get_recent_events(limit=10)) == 2
 
@@ -253,17 +282,17 @@ class TestPingPongTracker:
         )
 
         # Send a PING
-        ppc.handle_send_ping(ping_token="journal-ping-1")
+        ppc.handle_send_ping(ping_token=_token(name="journal-ping-1"))
 
         # Verify PING_SENT recorded
         journal = ppc.journal
         events = journal.get_recent_events(limit=10)
         assert len(events) == 1
         assert events[0]["type"] == PingPongEventType.PING_SENT.value
-        assert "journal-ping-1" in events[0]["token"]
+        assert events[0]["token"]
 
         # Receive matching PONG
-        ppc.handle_received_pong(pong_token="journal-ping-1")
+        ppc.handle_received_pong(pong_token=_token(name="journal-ping-1"))
 
         # Verify PONG_RECEIVED recorded with RTT
         events = journal.get_recent_events(limit=10)
@@ -272,7 +301,7 @@ class TestPingPongTracker:
         assert "rtt_ms" in events[1]
 
         # Receive unknown PONG
-        ppc.handle_received_pong(pong_token="unknown-pong-1")
+        ppc.handle_received_pong(pong_token=_token(name="unknown-pong-1"))
 
         # Verify PONG_UNKNOWN recorded
         events = journal.get_recent_events(limit=10)
@@ -312,11 +341,11 @@ class TestPingPongTracker:
         )
 
         # Send a PING
-        ppc.handle_send_ping(ping_token="expiring-ping")
+        ppc.handle_send_ping(ping_token=_token(name="expiring-ping"))
 
         # Manually expire it by setting seen_at to the past
         old_time = time.monotonic() - 10  # 10 seconds ago, past TTL
-        ppc._pending.seen_at["expiring-ping"] = old_time
+        ppc._pending.seen_at[_token(name="expiring-ping")] = old_time
 
         # Trigger cleanup
         ppc._cleanup_tracker(tracker=ppc._pending, tracker_name="pending")
@@ -326,7 +355,7 @@ class TestPingPongTracker:
         events = journal.get_recent_events(limit=10)
         assert len(events) == 2  # PING_SENT + PONG_EXPIRED
         assert events[1]["type"] == PingPongEventType.PONG_EXPIRED.value
-        assert "expiring-ping" in events[1]["token"]
+        assert events[1]["token"] == events[0]["token"]
 
     def test_pingpongcache_no_incident_without_recorder(self) -> None:
         """Verify no errors when incident_recorder is not provided."""
@@ -341,8 +370,8 @@ class TestPingPongTracker:
         )
 
         # Exceed threshold - should work fine without recorder
-        ppc.handle_send_ping(ping_token="ping-1")
-        ppc.handle_send_ping(ping_token="ping-2")
+        ppc.handle_send_ping(ping_token=_token(name="ping-1"))
+        ppc.handle_send_ping(ping_token=_token(name="ping-2"))
 
         # Just verify it didn't crash and state is correct
         assert len(ppc._pending) == 2
@@ -380,9 +409,9 @@ class TestPingPongTracker:
         assert ppc.has_connection_issue is True
 
         # Send PINGs - they should NOT be tracked
-        ppc.handle_send_ping(ping_token="ping1")
-        ppc.handle_send_ping(ping_token="ping2")
-        ppc.handle_send_ping(ping_token="ping3")
+        ppc.handle_send_ping(ping_token=_token(name="ping1"))
+        ppc.handle_send_ping(ping_token=_token(name="ping2"))
+        ppc.handle_send_ping(ping_token=_token(name="ping3"))
 
         # No PINGs should be in pending
         assert len(ppc._pending) == 0
@@ -422,13 +451,13 @@ class TestPingPongTracker:
         assert ppc.has_connection_issue is False
 
         # Send PINGs - they SHOULD be tracked
-        ppc.handle_send_ping(ping_token="ping1")
-        ppc.handle_send_ping(ping_token="ping2")
+        ppc.handle_send_ping(ping_token=_token(name="ping1"))
+        ppc.handle_send_ping(ping_token=_token(name="ping2"))
 
         # PINGs should be in pending
         assert len(ppc._pending) == 2
-        assert "ping1" in ppc._pending.tokens
-        assert "ping2" in ppc._pending.tokens
+        assert _token(name="ping1") in ppc._pending.tokens
+        assert _token(name="ping2") in ppc._pending.tokens
 
     def test_pingpongcache_pong_received_before_await_returns_is_matched(self) -> None:
         """
@@ -443,7 +472,7 @@ class TestPingPongTracker:
             event_bus_provider=central, central_info=central, interface_id="ifRace", allowed_delta=5, ttl=60
         )
 
-        token = "race-condition-token"
+        token = _token(name="race-condition-token")
 
         # Simulate: Token registered (as done BEFORE await proxy.ping())
         ppc.handle_send_ping(ping_token=token)
@@ -469,8 +498,8 @@ class TestPingPongTracker:
         )
 
         # Cause high pending (count becomes 2)
-        ts1 = str(datetime.now())
-        ts2 = str(datetime.now() + timedelta(seconds=1))
+        ts1 = create_ping_token(timestamp=datetime.now())
+        ts2 = create_ping_token(timestamp=datetime.now() + timedelta(seconds=1))
         ppc.handle_send_ping(ping_token=ts1)
         ppc.handle_send_ping(ping_token=ts2)
 
@@ -556,8 +585,8 @@ class TestPingPongTracker:
         )
 
         # Exceed pending threshold - should trigger incident
-        ppc.handle_send_ping(ping_token="ping-1")
-        ppc.handle_send_ping(ping_token="ping-2")  # Now count=2 > delta=1
+        ppc.handle_send_ping(ping_token=_token(name="ping-1"))
+        ppc.handle_send_ping(ping_token=_token(name="ping-2"))  # Now count=2 > delta=1
 
         # Wait for async task to complete
         await asyncio.sleep(0.1)
@@ -585,8 +614,8 @@ class TestPingPongTracker:
         )
 
         # Send unknown PONGs (no matching PINGs)
-        ppc2.handle_received_pong(pong_token="unknown-1")
-        ppc2.handle_received_pong(pong_token="unknown-2")  # Now count=2 > delta=1
+        ppc2.handle_received_pong(pong_token=_token(name="unknown-1"))
+        ppc2.handle_received_pong(pong_token=_token(name="unknown-2"))  # Now count=2 > delta=1
 
         # Wait for async task to complete
         await asyncio.sleep(0.1)
@@ -690,18 +719,18 @@ class TestPingPongTracker:
         num_entries = PING_PONG_CACHE_MAX_SIZE + 20
 
         for i in range(num_entries):
-            ppc.handle_send_ping(ping_token=f"token_{i:04d}")
+            ppc.handle_send_ping(ping_token=_token(name=f"token_{i:04d}"))
 
         # Should be capped at max size
         assert len(ppc._pending) == PING_PONG_CACHE_MAX_SIZE
 
         # Oldest entries should be evicted (token_0000 through token_0019)
         for i in range(20):
-            assert f"token_{i:04d}" not in ppc._pending.tokens
+            assert _token(name=f"token_{i:04d}") not in ppc._pending.tokens
 
         # Newest entries should remain
         for i in range(num_entries - PING_PONG_CACHE_MAX_SIZE, num_entries):
-            assert f"token_{i:04d}" in ppc._pending.tokens
+            assert _token(name=f"token_{i:04d}") in ppc._pending.tokens
 
     def test_pingpongcache_size_limit_evicts_oldest_unknown_entries(self) -> None:
         """
@@ -724,18 +753,18 @@ class TestPingPongTracker:
         num_entries = PING_PONG_CACHE_MAX_SIZE + 20
 
         for i in range(num_entries):
-            ppc.handle_received_pong(pong_token=f"unknown_{i:04d}")
+            ppc.handle_received_pong(pong_token=_token(name=f"unknown_{i:04d}"))
 
         # Should be capped at max size
         assert len(ppc._unknown) == PING_PONG_CACHE_MAX_SIZE
 
         # Oldest entries should be evicted
         for i in range(20):
-            assert f"unknown_{i:04d}" not in ppc._unknown.tokens
+            assert _token(name=f"unknown_{i:04d}") not in ppc._unknown.tokens
 
         # Newest entries should remain
         for i in range(num_entries - PING_PONG_CACHE_MAX_SIZE, num_entries):
-            assert f"unknown_{i:04d}" in ppc._unknown.tokens
+            assert _token(name=f"unknown_{i:04d}") in ppc._unknown.tokens
 
     @pytest.mark.parametrize("allowed_delta", [1, 2])
     def test_pingpongcache_thresholds_and_events(
@@ -757,7 +786,7 @@ class TestPingPongTracker:
         # Add pending pings beyond threshold to trigger high and a warning/event
         with caplog.at_level("WARNING"):
             for i in range(allowed_delta + 1):
-                ppc.handle_send_ping(ping_token=f"t{i}")
+                ppc.handle_send_ping(ping_token=_token(name=f"t{i}"))
         assert (len(ppc._pending) > ppc.allowed_delta) is True
 
         # One warning logged for pending pong mismatch (check for i18n key)
@@ -793,7 +822,7 @@ class TestPingPongTracker:
 
         # Unknown pong path: send a pong we never pinged
         with caplog.at_level("WARNING"):
-            ppc.handle_received_pong(pong_token="u999")
+            ppc.handle_received_pong(pong_token=_token(name="u999"))
         assert len(ppc._unknown) == 1
         # For a single unknown, may or may not exceed high depending on delta; ensure property access ok
         _ = len(ppc._pending) > ppc.allowed_delta
@@ -807,7 +836,7 @@ class TestPingPongTracker:
 
         # Stay in low state and send 5 pings
         for i in range(1, 6):
-            ppc.handle_send_ping(ping_token=str(datetime.now() + timedelta(seconds=i)))
+            ppc.handle_send_ping(ping_token=create_ping_token(timestamp=datetime.now() + timedelta(seconds=i)))
 
         pend_events = [
             get_ping_pong_info(e)
@@ -819,6 +848,25 @@ class TestPingPongTracker:
         # Expect events only for even counts up to 4
         assert counts == [2, 4]
 
+    async def test_pingpongcache_unanswered_since(self) -> None:
+        """The time since the last matching PONG starts with the first ping after it."""
+        ppc = PingPongTracker(
+            event_bus_provider=CentralStub(),
+            central_info=CentralStub(),
+            interface_id="ifA",
+            allowed_delta=10,
+            ttl=60,
+        )
+        assert ppc.unanswered_since is None
+        ppc.handle_send_ping(ping_token=_token(name="1"))
+        first = ppc.unanswered_since
+        assert first is not None
+        ppc.handle_send_ping(ping_token=_token(name="2"))
+        assert ppc.handle_received_pong(pong_token=_token(name="3")) is False
+        assert ppc.unanswered_since == first
+        assert ppc.handle_received_pong(pong_token=_token(name="2")) is True
+        assert ppc.unanswered_since is None
+
     def test_pingpongcache_unknown_pong_publishes_reset_event_on_drop_from_high(self) -> None:
         """Ensure a reset event (mismatch_count=0) is published when unknown pong count drops below threshold."""
         central = CentralStub()
@@ -827,8 +875,8 @@ class TestPingPongTracker:
         )
 
         # Add two unknown pongs to exceed allowed_delta=1 (puts us in "high" state)
-        ts1 = str(datetime.now() + timedelta(seconds=1000))
-        ts2 = str(datetime.now() + timedelta(seconds=1001))
+        ts1 = create_ping_token(timestamp=datetime.now() + timedelta(seconds=1000))
+        ts2 = create_ping_token(timestamp=datetime.now() + timedelta(seconds=1001))
         ppc.handle_received_pong(pong_token=ts1)
         ppc.handle_received_pong(pong_token=ts2)
 
@@ -872,8 +920,8 @@ class TestPingPongTracker:
 
         # Add two unknown pongs to exceed allowed_delta
         with caplog.at_level("WARNING"):
-            ppc.handle_received_pong(pong_token=str(datetime.now() + timedelta(seconds=1000)))
-            ppc.handle_received_pong(pong_token=str(datetime.now() + timedelta(seconds=1001)))
+            ppc.handle_received_pong(pong_token=create_ping_token(timestamp=datetime.now() + timedelta(seconds=1000)))
+            ppc.handle_received_pong(pong_token=create_ping_token(timestamp=datetime.now() + timedelta(seconds=1001)))
 
         # Warning should be logged (check for i18n key)
         assert any(

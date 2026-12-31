@@ -578,7 +578,11 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
                 )
                 del self._clients[client.interface_id]
 
-        # Second pass: initialize proxies in parallel (each interface is independent)
+        # Second pass: drop registrations a previous process left behind. All interfaces use the
+        # same callback URL, so this ends before the first of them registers.
+        await asyncio.gather(*(client.release_callback_url() for client in self._clients.values()))
+
+        # Third pass: initialize proxies in parallel (each interface is independent)
         async def _init_single_client(client: ClientProtocol) -> None:
             if await client.init_proxy() == ProxyInitState.INIT_SUCCESS:
                 _LOGGER.debug(

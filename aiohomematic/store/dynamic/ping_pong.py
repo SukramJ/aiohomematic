@@ -10,12 +10,15 @@ connection health issues and publishes interface events on mismatch thresholds.
 import asyncio
 from datetime import datetime
 import logging
+import re
+import secrets
 import time
 from typing import TYPE_CHECKING, Final
 
 from aiohomematic import i18n
 from aiohomematic.central.events import IntegrationIssue, SystemStatusChangedEvent
 from aiohomematic.const import (
+    DATETIME_FORMAT_MILLIS,
     PING_PONG_CACHE_MAX_SIZE,
     PING_PONG_MISMATCH_COUNT,
     PING_PONG_MISMATCH_COUNT_TTL,
@@ -33,6 +36,19 @@ if TYPE_CHECKING:
     from aiohomematic.central import CentralConnectionState
 
 _LOGGER: Final = logging.getLogger(__name__)
+
+# Timestamp in DATETIME_FORMAT_MILLIS and a random part
+_PING_TOKEN_PATTERN: Final = re.compile(r"\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}:\d{2}\.\d{6}'-[0-9a-f]{16}", re.ASCII)
+
+
+def create_ping_token(*, timestamp: datetime) -> str:
+    """Return a new token for a ping sent at the given time."""
+    return f"{timestamp.strftime(DATETIME_FORMAT_MILLIS)}-{secrets.token_hex(8)}"
+
+
+def is_ping_token(*, token: str) -> bool:
+    """Return if the text has the form of a ping token."""
+    return _PING_TOKEN_PATTERN.fullmatch(token) is not None
 
 
 class PingPongTracker(PingPongTrackerProtocol):
@@ -61,6 +77,7 @@ class PingPongTracker(PingPongTrackerProtocol):
         "_pending",
         "_retry_at",
         "_ttl",
+        "_unanswered_since",
         "_unknown",
     )
 
@@ -88,9 +105,12 @@ class PingPongTracker(PingPongTrackerProtocol):
         self._unknown: Final = PongTracker(tokens=set(), seen_at={})
         self._retry_at: Final[set[str]] = set()
         self._journal: Final = PingPongJournal()
+        # Monotonic time of the first ping sent after the last matching pong
+        self._unanswered_since: float | None = None
 
     allowed_delta: Final = DelegatedProperty[int](path="_allowed_delta")
     journal: Final = DelegatedProperty[PingPongJournal](path="_journal")
+    unanswered_since: Final = DelegatedProperty[float | None](path="_unanswered_since")
 
     @property
     def has_connection_issue(self) -> bool:
@@ -109,10 +129,20 @@ class PingPongTracker(PingPongTrackerProtocol):
         self._pending.clear()
         self._unknown.clear()
         self._journal.clear()
+        self._unanswered_since = None
 
-    def handle_received_pong(self, *, pong_token: str) -> None:
-        """Handle received pong token."""
+    def handle_received_pong(self, *, pong_token: str) -> bool:
+        """
+        Handle received pong token.
+
+        Return if it answers a pending ping. Anything that does not have the form of a
+        ping token cannot come from a ping of this library and is not tracked.
+        """
+        if not is_ping_token(token=pong_token):
+            _LOGGER.debug("PING PONG CACHE: Ignoring PONG with invalid token on %s", self._interface_id)
+            return False
         if self._pending.contains(token=pong_token):
+            self._unanswered_since = None
             # Calculate round-trip latency and emit metric event
             rtt_ms: float | None = None
             if (send_time := self._pending.seen_at.get(pong_token)) is not None:
@@ -134,22 +164,23 @@ class PingPongTracker(PingPongTrackerProtocol):
                 count,
                 pong_token,
             )
-        else:
-            # Record unknown PONG in journal
-            self._journal.record_pong_unknown(token=pong_token)
-            # Track unknown pong with monotonic insertion time for TTL expiry.
-            self._unknown.add(token=pong_token, timestamp=time.monotonic())
-            self._cleanup_tracker(tracker=self._unknown, tracker_name="unknown")
-            count = len(self._unknown)
-            self._check_and_publish_pong_event(mismatch_type=PingPongMismatchType.UNKNOWN)
-            _LOGGER.debug(
-                "PING PONG CACHE: Increase unknown PONG count: %s - %i for token: %s",
-                self._interface_id,
-                count,
-                pong_token,
-            )
-            # Schedule a single retry after 15s to try reconciling this PONG with a possible late PING.
-            self._schedule_unknown_pong_retry(token=pong_token, delay=15.0)
+            return True
+        # Record unknown PONG in journal
+        self._journal.record_pong_unknown(token=pong_token)
+        # Track unknown pong with monotonic insertion time for TTL expiry.
+        self._unknown.add(token=pong_token, timestamp=time.monotonic())
+        self._cleanup_tracker(tracker=self._unknown, tracker_name="unknown")
+        count = len(self._unknown)
+        self._check_and_publish_pong_event(mismatch_type=PingPongMismatchType.UNKNOWN)
+        _LOGGER.debug(
+            "PING PONG CACHE: Increase unknown PONG count: %s - %i for token: %s",
+            self._interface_id,
+            count,
+            pong_token,
+        )
+        # Schedule a single retry after 15s to try reconciling this PONG with a possible late PING.
+        self._schedule_unknown_pong_retry(token=pong_token, delay=15.0)
+        return False
 
     def handle_send_ping(self, *, ping_token: str) -> None:
         """Handle send ping token by tracking it as pending and publishing events."""
@@ -161,10 +192,14 @@ class PingPongTracker(PingPongTrackerProtocol):
                 self._interface_id,
                 ping_token,
             )
+            self._unanswered_since = None
             return
         # Record PING in journal
         self._journal.record_ping_sent(token=ping_token)
-        self._pending.add(token=ping_token, timestamp=time.monotonic())
+        now = time.monotonic()
+        self._pending.add(token=ping_token, timestamp=now)
+        if self._unanswered_since is None:
+            self._unanswered_since = now
         self._cleanup_tracker(tracker=self._pending, tracker_name="pending")
         # Throttle event emission to every second ping to avoid spamming callbacks,
         # but always publish when crossing the high threshold.
@@ -390,8 +425,8 @@ class PingPongTracker(PingPongTrackerProtocol):
 
         If no looper is available on the central (e.g. in unit tests), skip scheduling.
         """
-        # Coalesce multiple schedules for the same token
-        if token in self._retry_at:
+        # Coalesce multiple schedules for the same token, and never track more than the trackers do
+        if token in self._retry_at or len(self._retry_at) >= PING_PONG_CACHE_MAX_SIZE:
             return
         self._retry_at.add(token)
 

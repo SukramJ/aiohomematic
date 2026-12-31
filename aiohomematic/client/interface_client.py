@@ -68,6 +68,7 @@ from aiohomematic.interfaces.client import ClientDependenciesProtocol, ClientPro
 from aiohomematic.model.support import convert_value
 from aiohomematic.property_decorators import DelegatedProperty
 from aiohomematic.store.dynamic import CommandTracker, PingPongTracker
+from aiohomematic.store.dynamic.ping_pong import create_ping_token
 from aiohomematic.store.types import IncidentSeverity, IncidentType
 from aiohomematic.support import extract_exc_args, supports_rx_mode
 from aiohomematic.support.address import get_device_address, is_channel_address, is_paramset_key
@@ -93,6 +94,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
 
     __slots__ = (
         "_backend",
+        "_callback_url_released",
         "_central",
         "_command_retry_handler",
         "_command_throttle",
@@ -144,6 +146,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
             event_key=backend.interface_id,
             handler=self._on_client_state_changed_event,
         )
+        self._callback_url_released: bool = False
         self._connection_error_count: int = 0
         self._is_callback_alive: bool = True
         self._reconnect_attempts: int = 0
@@ -221,6 +224,11 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
     version: Final = DelegatedProperty[str](path="_version")
 
     @property
+    def _callback_id(self) -> str:
+        """Return the id used towards the backend, which it sends back with every callback."""
+        return self._central.cache_coordinator.callback_id_store.get_callback_id(interface_id=self.interface_id)
+
+    @property
     def in_flight_commands(self) -> Mapping[DataPointKey, Any]:
         """Return the dict of values currently in flight (send started, backend not yet returned)."""
         return self._in_flight_commands
@@ -274,10 +282,10 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         """Check if proxy is still initialized."""
         try:
             dt_now = datetime.now()
-            caller_id: str | None = None
+            caller_id = self._callback_id if self._backend.capabilities.rpc_callback else None
             if handle_ping_pong and self._backend.capabilities.ping_pong and self.is_initialized:
-                token = dt_now.strftime(format=DATETIME_FORMAT_MILLIS)
-                caller_id = f"{self.interface_id}#{token}"
+                token = create_ping_token(timestamp=dt_now)
+                caller_id = f"{self._callback_id}#{token}"
                 # Register token BEFORE sending ping to avoid race condition:
                 # CCU may respond with PONG before await returns
                 self._ping_pong_tracker.handle_send_ping(ping_token=token)
@@ -349,6 +357,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
             )
             return ProxyInitState.DE_INIT_FAILED
 
+        self._callback_url_released = True
         self.modified_at = INIT_DATETIME
         return ProxyInitState.DE_INIT_SUCCESS
 
@@ -774,6 +783,8 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
             self._mark_all_devices_forced_availability(forced_availability=ForcedDeviceAvailability.FORCE_FALSE)
             return ProxyInitState.INIT_FAILED
 
+        await self.release_callback_url()
+
         # Record modified_at before init to detect callback during init
         # This is used to work around VirtualDevices service bug where init()
         # times out but listDevices callback was successfully received
@@ -783,7 +794,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
             self._ping_pong_tracker.clear()
             init_url = self._get_init_url()
             _LOGGER.debug("PROXY_INIT: init('%s', '%s')", init_url, self.interface_id)
-            await self._backend.init_proxy(init_url=init_url, interface_id=self.interface_id)
+            await self._backend.init_proxy(init_url=init_url, interface_id=self._callback_id)
             init_success = True
         except BaseHomematicException as bhexc:
             # Check if we received a callback during init (modified_at was updated)
@@ -827,13 +838,18 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         if self._state_machine.is_failed or self._state_machine.state == ClientState.RECONNECTING:
             return False
 
+        # Two things must hold: events arrive, and the backend answers the pings. Events alone
+        # do not show that the registration of this client still exists.
+        now = time.monotonic()
+        last_event_monotonic = self._central.event_coordinator.get_last_event_monotonic_for_interface(
+            interface_id=self.interface_id
+        )
+        unanswered_since = self._ping_pong_tracker.unanswered_since
         if (
-            last_event_monotonic := self._central.event_coordinator.get_last_event_monotonic_for_interface(
-                interface_id=self.interface_id
-            )
+            alive_until := min((ts for ts in (last_event_monotonic, unanswered_since) if ts is not None), default=None)
         ) is not None:
             callback_warn = self._central.config.timeout_config.callback_warn_interval
-            if (seconds_since_last_event := time.monotonic() - last_event_monotonic) > callback_warn:
+            if (seconds_since_last_event := now - alive_until) > callback_warn:
                 if self._is_callback_alive:
                     self._central.event_bus.publish_sync(
                         event=SystemStatusChangedEvent(
@@ -849,11 +865,12 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
                             interface_id=self.interface_id
                         ),
                     )
+                seconds = int(seconds_since_last_event)
                 _LOGGER.error(
-                    i18n.tr(
-                        key="log.client.is_callback_alive.no_events",
-                        interface_id=self.interface_id,
-                        seconds=int(seconds_since_last_event),
+                    i18n.tr(key="log.client.is_callback_alive.no_pong", interface_id=self.interface_id, seconds=seconds)
+                    if last_event_monotonic is None or now - last_event_monotonic <= callback_warn
+                    else i18n.tr(
+                        key="log.client.is_callback_alive.no_events", interface_id=self.interface_id, seconds=seconds
                     )
                 )
                 return False
@@ -1142,6 +1159,31 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         """Reinitialize proxy."""
         await self.deinit_proxy()
         return await self.init_proxy()
+
+    async def release_callback_url(self) -> None:
+        """
+        Remove the registration that the backend may still hold for the callback URL.
+
+        A process that ended without de-initializing leaves its registration behind.
+        rfd and hs485d identify a registration by its URL and keep the id of the first
+        ``init()`` (OpenCCU-Base, HSSManager::PlatformInit), so their events would go on
+        carrying the id of the old registration. Done once per client: afterwards the
+        URL is only registered with the id of this client.
+        """
+        if self._callback_url_released or not self._backend.capabilities.rpc_callback:
+            return
+        try:
+            await self._backend.deinit_proxy(init_url=self._get_init_url())
+        except BaseHomematicException as bhexc:
+            # init() is tried regardless and reports a backend that does not answer.
+            _LOGGER.debug(
+                "RELEASE_CALLBACK_URL failed: %s [%s] for %s",
+                bhexc.name,
+                extract_exc_args(exc=bhexc),
+                self.interface_id,
+            )
+            return
+        self._callback_url_released = True
 
     async def remove_link(self, *, sender_address: str, receiver_address: str) -> None:
         """Remove a link between two devices."""

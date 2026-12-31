@@ -34,11 +34,11 @@ Purpose: Event callbacks from backend; many CCU operations can also be done via 
 
 ### Inbound events (push from backend)
 
-1. Backend calls the local callback server started by Central (xml_rpc_server.AsyncXmlRpcServer), method AsyncRPCFunctions.event(interface_id, channel_address, parameter, value).
-2. AsyncRPCFunctions looks up the Central for interface_id and forwards the event via decorators to Central's event_coordinator.data_point_event(...).
+1. Backend calls the local callback server started by Central (xml_rpc_server.AsyncXmlRpcServer), method AsyncRPCFunctions.event(callback_id, channel_address, parameter, value).
+2. AsyncRPCFunctions looks up the Central and the interface_id for the callback_id (the id given to init(): interface_id plus a random suffix, see `CallbackIdStore`) and forwards the event via decorators to Central's event_coordinator.data_point_event(...).
 3. Central resolves the target DataPoint from (channel_address, parameter), converts value if needed, updates dynamic caches and the DataPoint's internal state.
 4. Central publishes events via the EventBus system (DataPointValueReceivedEvent, DeviceStateChangedEvent, etc.). Subscribers receive notifications through `EventBus.subscribe()`. Connection health metadata (PingPongTracker, last-seen timestamps) is updated. PingPongTracker records incidents to IncidentStore when mismatch thresholds are exceeded. Pending CommandTracker entries may be reconciled if the event confirms a write.
-5. If the event indicates structural changes (newDevices, deleteDevices, updateDevice, replaceDevice, readdedDevice), the respective AsyncRPCFunctions handlers forward to Central which triggers model updates (reload descriptions, add/remove devices/channels).
+5. If the event indicates structural changes (newDevices, deleteDevices, updateDevice, replaceDevice, readdedDevice), the respective AsyncRPCFunctions handlers forward to Central which triggers model updates (reload descriptions, add/remove devices/channels). The handlers run in a queue per interface, apart from the events. A device is only removed when the backend no longer lists it, and only replaced once its new descriptions are there.
 
 ---
 

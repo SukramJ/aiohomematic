@@ -253,6 +253,40 @@ class TestEventCoordinatorDataPointEvent:
         client.ping_pong_tracker.handle_received_pong.assert_called_once_with(pong_token="test_token")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("value", "is_matched", "is_seen"),
+        [
+            ("BidCos-RF#test_token", True, True),
+            ("BidCos-RF#test_token", False, False),
+            ("other#test_token", True, False),
+            ("BidCos-RF#one#two", False, False),
+            ("no separator", True, False),
+            (42, True, False),
+        ],
+    )
+    async def test_data_point_event_pong_shows_life_only_if_matched(
+        self, value: object, is_matched: bool, is_seen: bool
+    ) -> None:
+        """Only the answer to an own ping counts as a sign of life."""
+        central = _FakeCentral()
+        client = _FakeClient(has_ping_pong=True)
+        client.ping_pong_tracker.handle_received_pong.return_value = is_matched
+        central._clients["BidCos-RF"] = client
+        coordinator = EventCoordinator(
+            client_provider=central,
+            device_name_resolver=lambda *, device_address: None,
+            event_bus=central.event_bus,
+            health_tracker=central.health_tracker,
+            task_scheduler=central.looper,
+        )  # type: ignore[arg-type]
+
+        await coordinator.data_point_event(
+            interface_id="BidCos-RF", channel_address="CENTRAL", parameter=Parameter.PONG, value=value
+        )
+
+        assert (coordinator.get_last_event_monotonic_for_interface(interface_id="BidCos-RF") is not None) is is_seen
+
+    @pytest.mark.asyncio
     async def test_data_point_event_publishes_to_event_bus(self) -> None:
         """Data point event should publish events to EventBus."""
 

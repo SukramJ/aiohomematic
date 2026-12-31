@@ -288,6 +288,7 @@ CONF_USERNAME: Final = "username"
 DATETIME_FORMAT: Final = "%d.%m.%Y %H:%M:%S"
 DATETIME_FORMAT_MILLIS: Final = "%d.%m.%Y %H:%M:%S.%f'"
 DUMMY_SERIAL: Final = "SN0815"
+FILE_CALLBACK_ID: Final = "homematic_callback_id"
 FILE_DEVICES: Final = "homematic_devices"
 FILE_INCIDENTS: Final = "homematic_incidents"
 FILE_PARAMSETS: Final = "homematic_paramsets"
@@ -339,6 +340,14 @@ VALUE_CHANGE_READY_CHECK_INTERVAL: Final = 1.0
 VALUE_CHANGE_STRUCTURE_SCAN_MIN_INTERVAL: Final = 10.0
 VALUE_CHANGE_UNSUBSCRIBE_TIMEOUT: Final = 5.0
 MAX_RPC_BACKGROUND_TASKS: Final = 10000
+# Device callbacks (deleteDevices, updateDevice, ...) that wait or run, per interface. Equal ones are merged.
+MAX_RPC_DEVICE_TASKS: Final = 1000
+MAX_RPC_NEW_DEVICES_TASKS: Final = 100  # newDevices callbacks that wait or run, per interface
+MAX_RPC_PARALLEL_DEVICE_TASKS: Final = 8  # Device callbacks that run at the same time, per interface
+# rfd and hs485d put at most 200 queued events into one system.multicall, and all service messages after init()
+MAX_RPC_MULTICALL_CALLS: Final = 5000
+# Calls that carry the id of the registration. Their parameters are neither logged nor recorded.
+RPC_METHODS_WITH_CALLBACK_ID: Final = frozenset({"clientServerInitialized", "init", "ping"})
 MAX_WAIT_FOR_CALLBACK: Final = 60
 NO_CACHE_ENTRY: Final = "NO_CACHE_ENTRY"
 DEVICE_DESCRIPTIONS_ZIP_DIR: Final = "device_descriptions"

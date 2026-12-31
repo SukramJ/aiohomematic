@@ -44,6 +44,7 @@ from aiohomematic.client.circuit_breaker import CircuitBreaker, CircuitBreakerCo
 from aiohomematic.const import (
     ISO_8859_1,
     MAX_XML_RPC_RESPONSE_SIZE,
+    RPC_METHODS_WITH_CALLBACK_ID,
     XML_RPC_STOP_TIMEOUT,
     XML_RPC_TOTAL_TIMEOUT_FACTOR,
     ParamsetKey,
@@ -544,7 +545,10 @@ class AioXmlRpcProxy(BaseRpcProxy, xmlrpc.client.ServerProxy):
             if is_bypass or not self._connection_state.is_issue(issuer=self, iid=self._interface_id):
                 args = _cleanup_args(*args)
                 if _LOGGER.isEnabledFor(logging.DEBUG):
-                    _LOGGER.debug("XmlRPC.__ASYNC_REQUEST: %s", _get_loggable_args(args=args))
+                    _LOGGER.debug(
+                        "XmlRPC.__ASYNC_REQUEST: %s",
+                        method if method in RPC_METHODS_WITH_CALLBACK_ID else _get_loggable_args(args=args),
+                    )
                 job = self._looper.async_add_executor_job(
                     # pylint: disable=protected-access
                     parent._ServerProxy__request,  # type: ignore[attr-defined]

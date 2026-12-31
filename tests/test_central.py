@@ -16,7 +16,6 @@ from aiohomematic.central import CentralConfig, SchedulerJob, check_config as ce
 from aiohomematic.central.events import SystemStatusChangedEvent
 from aiohomematic.client import InterfaceConfig
 from aiohomematic.const import (
-    DATETIME_FORMAT_MILLIS,
     LOCAL_HOST,
     PING_PONG_MISMATCH_COUNT,
     DataPointCategory,
@@ -36,9 +35,12 @@ from aiohomematic.exceptions import (
     BaseHomematicException,
     NoClientsException,
 )
+from aiohomematic.store.dynamic.ping_pong import create_ping_token
 from aiohomematic_test_support import const
 from aiohomematic_test_support.factory import FactoryWithClient
 from aiohomematic_test_support.helper import load_device_description
+
+from tests.helpers.backend_devices import deleted_at_backend
 
 TEST_DEVICES: set[str] = {"VCU2128127", "VCU6354483"}
 
@@ -691,7 +693,8 @@ class TestCentralDeviceManagement:
             == 20
         )
 
-        await central.device_coordinator.delete_devices(interface_id=const.INTERFACE_ID, addresses=["VCU2128127"])
+        with deleted_at_backend(central=central, interface_id=const.INTERFACE_ID, addresses=["VCU2128127"]):
+            await central.device_coordinator.delete_devices(interface_id=const.INTERFACE_ID, addresses=["VCU2128127"])
         assert len(central.device_registry.devices) == 1
         assert len(central.query_facade.get_data_points(exclude_no_create=False)) == 34
         assert len(central.cache_coordinator.device_descriptions._raw_device_descriptions.get(const.INTERFACE_ID)) == 9
@@ -736,9 +739,12 @@ class TestCentralDeviceManagement:
 
         assert len(central.device_registry.devices) == 3
         assert len(central.query_facade.get_data_points()) == 350
-        await central.device_coordinator.delete_devices(
-            interface_id=const.INTERFACE_ID, addresses=["VCU4264293", "VCU0000057"]
-        )
+        with deleted_at_backend(
+            central=central, interface_id=const.INTERFACE_ID, addresses=["VCU4264293", "VCU0000057"]
+        ):
+            await central.device_coordinator.delete_devices(
+                interface_id=const.INTERFACE_ID, addresses=["VCU4264293", "VCU0000057"]
+            )
         assert len(central.device_registry.devices) == 1
         assert len(central.query_facade.get_data_points()) == 100
         await central.device_coordinator.delete_device(interface_id=const.INTERFACE_ID, device_address="VCU0000001")
@@ -1028,7 +1034,7 @@ class TestCentralPingPong:
                 interface_id=interface_id,
                 channel_address="",
                 parameter=Parameter.PONG,
-                value=f"{interface_id}#{datetime.now().strftime(DATETIME_FORMAT_MILLIS)}",
+                value=f"{interface_id}#{create_ping_token(timestamp=datetime.now())}",
             )
             count += 1
 

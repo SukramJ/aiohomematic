@@ -111,6 +111,7 @@ class _FakeCentral:
             data_cache=SimpleNamespace(add_data=lambda **kwargs: None),
             device_descriptions=self.device_descriptions,
             incident_store=None,
+            callback_id_store=SimpleNamespace(get_callback_id=lambda *, interface_id: f"{interface_id}-suffix"),
         )
 
     @property

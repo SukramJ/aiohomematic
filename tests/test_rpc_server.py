@@ -33,8 +33,8 @@ def clear_server_singleton():
 # --- AsyncXmlRpcDispatcher Tests ---
 
 
-def test_dispatcher_register_instance():
-    """Test method registration from an instance."""
+def test_dispatcher_register_methods():
+    """Only the named methods of an instance are registered."""
     dispatcher = AsyncXmlRpcDispatcher()
 
     class TestMethods:
@@ -48,11 +48,9 @@ def test_dispatcher_register_instance():
             return "private"
 
     instance = TestMethods()
-    dispatcher.register_instance(instance=instance)
+    dispatcher.register_methods(instance=instance, names=("public_method",))
 
-    assert "public_method" in dispatcher._methods
-    assert "another_method" in dispatcher._methods
-    assert "_private_method" not in dispatcher._methods
+    assert set(dispatcher._methods) == {"public_method"}
 
 
 def test_dispatcher_register_introspection_functions():
@@ -60,9 +58,7 @@ def test_dispatcher_register_introspection_functions():
     dispatcher = AsyncXmlRpcDispatcher()
     dispatcher.register_introspection_functions()
 
-    assert "system.listMethods" in dispatcher._methods
-    assert "system.methodHelp" in dispatcher._methods
-    assert "system.methodSignature" in dispatcher._methods
+    assert set(dispatcher._methods) == {"system.listMethods", "system.multicall"}
 
 
 @pytest.mark.asyncio
@@ -77,7 +73,7 @@ async def test_dispatcher_system_list_methods():
         async def method_b(self) -> None:
             pass
 
-    dispatcher.register_instance(instance=TestMethods())
+    dispatcher.register_methods(instance=TestMethods(), names=("method_a", "method_b"))
     dispatcher.register_introspection_functions()
 
     methods = await dispatcher._system_list_methods()
@@ -85,41 +81,6 @@ async def test_dispatcher_system_list_methods():
     assert "method_a" in methods
     assert "method_b" in methods
     assert "system.listMethods" in methods
-
-
-@pytest.mark.asyncio
-async def test_dispatcher_system_method_help():
-    """Test system.methodHelp introspection."""
-    dispatcher = AsyncXmlRpcDispatcher()
-
-    class TestMethods:
-        async def documented_method(self) -> None:
-            """Perform a documented action."""
-
-        async def undocumented_method(self) -> None:
-            pass
-
-    dispatcher.register_instance(instance=TestMethods())
-    dispatcher.register_introspection_functions()
-
-    help_text = await dispatcher._system_method_help("documented_method")
-    assert "Perform a documented action." in help_text
-
-    no_help = await dispatcher._system_method_help("undocumented_method")
-    assert no_help == ""
-
-    missing_help = await dispatcher._system_method_help("nonexistent")
-    assert missing_help == ""
-
-
-@pytest.mark.asyncio
-async def test_dispatcher_system_method_signature():
-    """Test system.methodSignature introspection."""
-    dispatcher = AsyncXmlRpcDispatcher()
-    dispatcher.register_introspection_functions()
-
-    result = await dispatcher._system_method_signature("any_method")
-    assert result == "signatures not supported"
 
 
 @pytest.mark.asyncio
@@ -131,7 +92,7 @@ async def test_dispatcher_dispatch_success():
         async def add(self, a: int, b: int) -> int:
             return a + b
 
-    dispatcher.register_instance(instance=TestMethods())
+    dispatcher.register_methods(instance=TestMethods(), names=("add",))
 
     xml_request = xmlrpc.client.dumps((5, 3), methodname="add")
     response_bytes = await dispatcher.dispatch(xml_data=xml_request.encode("utf-8"))
@@ -164,7 +125,7 @@ async def test_dispatcher_dispatch_method_exception():
         async def failing_method(self) -> None:
             raise ValueError("Test error")
 
-    dispatcher.register_instance(instance=TestMethods())
+    dispatcher.register_methods(instance=TestMethods(), names=("failing_method",))
 
     xml_request = xmlrpc.client.dumps((), methodname="failing_method")
     response_bytes = await dispatcher.dispatch(xml_data=xml_request.encode("utf-8"))
@@ -198,7 +159,7 @@ async def test_dispatcher_dispatch_none_result_becomes_true():
         async def void_method(self) -> None:
             pass
 
-    dispatcher.register_instance(instance=TestMethods())
+    dispatcher.register_methods(instance=TestMethods(), names=("void_method",))
 
     xml_request = xmlrpc.client.dumps((), methodname="void_method")
     response_bytes = await dispatcher.dispatch(xml_data=xml_request.encode("utf-8"))
@@ -222,7 +183,7 @@ async def test_dispatcher_system_multicall():
         async def void_method(self) -> None:
             pass
 
-    dispatcher.register_instance(instance=TestMethods())
+    dispatcher.register_methods(instance=TestMethods(), names=("add", "multiply", "void_method"))
     dispatcher.register_introspection_functions()
 
     # Test multicall with multiple methods
@@ -246,7 +207,7 @@ async def test_dispatcher_system_multicall_with_unknown_method():
         async def known_method(self) -> str:
             return "ok"
 
-    dispatcher.register_instance(instance=TestMethods())
+    dispatcher.register_methods(instance=TestMethods(), names=("known_method",))
     dispatcher.register_introspection_functions()
 
     calls = [
@@ -274,7 +235,7 @@ async def test_dispatcher_system_multicall_with_exception():
         async def ok_method(self) -> str:
             return "success"
 
-    dispatcher.register_instance(instance=TestMethods())
+    dispatcher.register_methods(instance=TestMethods(), names=("failing_method", "ok_method"))
     dispatcher.register_introspection_functions()
 
     calls = [
@@ -300,6 +261,12 @@ def _create_mock_server():
     return rpc_functions, mock_server
 
 
+async def _finish_tasks(*, rpc_functions: AsyncRPCFunctions) -> None:
+    """Wait until everything the callbacks started has ended."""
+    while rpc_functions.active_tasks_count:
+        await asyncio.sleep(0)
+
+
 def _create_mock_central_entry():
     """Create a mock central entry."""
     mock_entry = MagicMock()
@@ -323,9 +290,10 @@ async def test_rpc_functions_delete_devices():
     """Test deleteDevices callback."""
     rpc_functions, mock_server = _create_mock_server()
     mock_entry = _create_mock_central_entry()
-    mock_server.get_central_entry.return_value = mock_entry
+    mock_server.resolve_callback_id.return_value = (mock_entry, "test-interface")
 
-    await rpc_functions.deleteDevices("test-interface", ["ADDR1", "ADDR2"])
+    await rpc_functions.deleteDevices("callback-id", ["ADDR1", "ADDR2"])
+    await _finish_tasks(rpc_functions=rpc_functions)
 
     mock_entry.central.device_coordinator.delete_devices.assert_called_once_with(
         interface_id="test-interface",
@@ -337,7 +305,7 @@ async def test_rpc_functions_delete_devices():
 async def test_rpc_functions_delete_devices_no_central():
     """Test deleteDevices when no central is found."""
     rpc_functions, mock_server = _create_mock_server()
-    mock_server.get_central_entry.return_value = None
+    mock_server.resolve_callback_id.return_value = None
 
     # Should not raise
     await rpc_functions.deleteDevices("unknown-interface", ["ADDR1"])
@@ -348,9 +316,10 @@ async def test_rpc_functions_event():
     """Test event callback."""
     rpc_functions, mock_server = _create_mock_server()
     mock_entry = _create_mock_central_entry()
-    mock_server.get_central_entry.return_value = mock_entry
+    mock_server.resolve_callback_id.return_value = (mock_entry, "test-interface")
 
-    await rpc_functions.event("test-interface", "ADDR:1", "STATE", True)
+    await rpc_functions.event("callback-id", "ADDR:1", "STATE", True)
+    await _finish_tasks(rpc_functions=rpc_functions)
 
     mock_entry.central.event_coordinator.data_point_event.assert_called_once_with(
         interface_id="test-interface",
@@ -363,14 +332,15 @@ async def test_rpc_functions_event():
 @pytest.mark.asyncio
 async def test_rpc_functions_error():
     """Test error callback."""
-    rpc_functions, _ = _create_mock_server()
+    rpc_functions, mock_server = _create_mock_server()
+    mock_server.resolve_callback_id.return_value = (_create_mock_central_entry(), "test-interface")
 
     with patch("aiohomematic.central.rpc_server.hmcl") as mock_hmcl:
         mock_client = MagicMock()
         mock_client.central.event_coordinator.publish_system_event = MagicMock()
         mock_hmcl.get_client.return_value = mock_client
 
-        await rpc_functions.error("test-interface", "1", "Test error message")
+        await rpc_functions.error("callback-id", "1", "Test error message")
 
         mock_hmcl.get_client.assert_called_with(interface_id="test-interface")
 
@@ -386,9 +356,9 @@ async def test_rpc_functions_list_devices():
         MagicMock(__iter__=lambda s: iter([("ADDRESS", "ADDR2"), ("TYPE", "DIMMER")])),
     ]
     mock_entry.central.device_coordinator.list_devices.return_value = mock_descriptions
-    mock_server.get_central_entry.return_value = mock_entry
+    mock_server.resolve_callback_id.return_value = (mock_entry, "test-interface")
 
-    result = await rpc_functions.listDevices("test-interface")
+    result = await rpc_functions.listDevices("callback-id")
 
     assert isinstance(result, list)
 
@@ -397,7 +367,7 @@ async def test_rpc_functions_list_devices():
 async def test_rpc_functions_list_devices_no_central():
     """Test listDevices when no central is found."""
     rpc_functions, mock_server = _create_mock_server()
-    mock_server.get_central_entry.return_value = None
+    mock_server.resolve_callback_id.return_value = None
 
     result = await rpc_functions.listDevices("unknown-interface")
 
@@ -409,14 +379,15 @@ async def test_rpc_functions_new_devices():
     """Test newDevices callback."""
     rpc_functions, mock_server = _create_mock_server()
     mock_entry = _create_mock_central_entry()
-    mock_server.get_central_entry.return_value = mock_entry
+    mock_server.resolve_callback_id.return_value = (mock_entry, "test-interface")
 
     device_descriptions = [
         {"ADDRESS": "ADDR1", "TYPE": "SWITCH"},
         {"ADDRESS": "ADDR2", "TYPE": "DIMMER"},
     ]
 
-    await rpc_functions.newDevices("test-interface", device_descriptions)
+    await rpc_functions.newDevices("callback-id", device_descriptions)
+    await _finish_tasks(rpc_functions=rpc_functions)
 
     mock_entry.central.device_coordinator.add_new_devices.assert_called_once()
     call_args = mock_entry.central.device_coordinator.add_new_devices.call_args
@@ -428,11 +399,12 @@ async def test_rpc_functions_readded_device():
     """Test readdedDevice callback."""
     rpc_functions, mock_server = _create_mock_server()
     mock_entry = _create_mock_central_entry()
-    mock_server.get_central_entry.return_value = mock_entry
+    mock_server.resolve_callback_id.return_value = (mock_entry, "test-interface")
 
-    await rpc_functions.readdedDevice("test-interface", ["ADDR1", "ADDR2"])
+    await rpc_functions.readdedDevice("callback-id", ["ADDR1", "ADDR2"])
+    await _finish_tasks(rpc_functions=rpc_functions)
 
-    mock_server.get_central_entry.assert_called_with(interface_id="test-interface")
+    mock_server.resolve_callback_id.assert_called_with(callback_id="callback-id")
     mock_entry.central.device_coordinator.readd_device.assert_called_once()
     call_args = mock_entry.central.device_coordinator.readd_device.call_args
     assert call_args.kwargs["interface_id"] == "test-interface"
@@ -444,11 +416,12 @@ async def test_rpc_functions_replace_device():
     """Test replaceDevice callback."""
     rpc_functions, mock_server = _create_mock_server()
     mock_entry = _create_mock_central_entry()
-    mock_server.get_central_entry.return_value = mock_entry
+    mock_server.resolve_callback_id.return_value = (mock_entry, "test-interface")
 
-    await rpc_functions.replaceDevice("test-interface", "OLD_ADDR", "NEW_ADDR")
+    await rpc_functions.replaceDevice("callback-id", "OLD_ADDR", "NEW_ADDR")
+    await _finish_tasks(rpc_functions=rpc_functions)
 
-    mock_server.get_central_entry.assert_called_with(interface_id="test-interface")
+    mock_server.resolve_callback_id.assert_called_with(callback_id="callback-id")
     mock_entry.central.device_coordinator.replace_device.assert_called_once()
     call_args = mock_entry.central.device_coordinator.replace_device.call_args
     assert call_args.kwargs["interface_id"] == "test-interface"
@@ -461,11 +434,12 @@ async def test_rpc_functions_update_device_links():
     """Test updateDevice callback with hint=1 (link partner change)."""
     rpc_functions, mock_server = _create_mock_server()
     mock_entry = _create_mock_central_entry()
-    mock_server.get_central_entry.return_value = mock_entry
+    mock_server.resolve_callback_id.return_value = (mock_entry, "test-interface")
 
-    await rpc_functions.updateDevice("test-interface", "ADDR1:0", 1)
+    await rpc_functions.updateDevice("callback-id", "ADDR1:0", 1)
+    await _finish_tasks(rpc_functions=rpc_functions)
 
-    mock_server.get_central_entry.assert_called_with(interface_id="test-interface")
+    mock_server.resolve_callback_id.assert_called_with(callback_id="callback-id")
     mock_entry.central.device_coordinator.refresh_device_link_peers.assert_called_once()
     call_args = mock_entry.central.device_coordinator.refresh_device_link_peers.call_args
     assert call_args.kwargs["device_address"] == "ADDR1"
@@ -476,11 +450,12 @@ async def test_rpc_functions_update_device_firmware():
     """Test updateDevice callback with hint=0 (firmware update)."""
     rpc_functions, mock_server = _create_mock_server()
     mock_entry = _create_mock_central_entry()
-    mock_server.get_central_entry.return_value = mock_entry
+    mock_server.resolve_callback_id.return_value = (mock_entry, "test-interface")
 
-    await rpc_functions.updateDevice("test-interface", "ADDR1", 0)
+    await rpc_functions.updateDevice("callback-id", "ADDR1", 0)
+    await _finish_tasks(rpc_functions=rpc_functions)
 
-    mock_server.get_central_entry.assert_called_with(interface_id="test-interface")
+    mock_server.resolve_callback_id.assert_called_with(callback_id="callback-id")
     mock_entry.central.device_coordinator.update_device.assert_called_once()
     call_args = mock_entry.central.device_coordinator.update_device.call_args
     assert call_args.kwargs["interface_id"] == "test-interface"
@@ -492,10 +467,11 @@ async def test_rpc_functions_readded_device_filters_channel_addresses():
     """Test readdedDevice filters out channel addresses."""
     rpc_functions, mock_server = _create_mock_server()
     mock_entry = _create_mock_central_entry()
-    mock_server.get_central_entry.return_value = mock_entry
+    mock_server.resolve_callback_id.return_value = (mock_entry, "test-interface")
 
     # Mix of device and channel addresses
-    await rpc_functions.readdedDevice("test-interface", ["ADDR1", "ADDR1:0", "ADDR2", "ADDR2:1"])
+    await rpc_functions.readdedDevice("callback-id", ["ADDR1", "ADDR1:0", "ADDR2", "ADDR2:1"])
+    await _finish_tasks(rpc_functions=rpc_functions)
 
     mock_entry.central.device_coordinator.readd_device.assert_called_once()
     call_args = mock_entry.central.device_coordinator.readd_device.call_args
@@ -508,10 +484,11 @@ async def test_rpc_functions_readded_device_only_channel_addresses():
     """Test readdedDevice does nothing when only channel addresses provided."""
     rpc_functions, mock_server = _create_mock_server()
     mock_entry = _create_mock_central_entry()
-    mock_server.get_central_entry.return_value = mock_entry
+    mock_server.resolve_callback_id.return_value = (mock_entry, "test-interface")
 
     # Only channel addresses (all contain ":")
-    await rpc_functions.readdedDevice("test-interface", ["ADDR1:0", "ADDR1:1", "ADDR2:0"])
+    await rpc_functions.readdedDevice("callback-id", ["ADDR1:0", "ADDR1:1", "ADDR2:0"])
+    await _finish_tasks(rpc_functions=rpc_functions)
 
     # Should not call readd_device since no device addresses remain
     mock_entry.central.device_coordinator.readd_device.assert_not_called()
@@ -521,11 +498,11 @@ async def test_rpc_functions_readded_device_only_channel_addresses():
 async def test_rpc_functions_readded_device_no_central_entry():
     """Test readdedDevice does nothing when no central entry found."""
     rpc_functions, mock_server = _create_mock_server()
-    mock_server.get_central_entry.return_value = None
+    mock_server.resolve_callback_id.return_value = None
 
     await rpc_functions.readdedDevice("unknown-interface", ["ADDR1", "ADDR2"])
 
-    mock_server.get_central_entry.assert_called_with(interface_id="unknown-interface")
+    mock_server.resolve_callback_id.assert_called_with(callback_id="unknown-interface")
     # No exception should be raised
 
 
@@ -534,9 +511,10 @@ async def test_rpc_functions_readded_device_empty_addresses():
     """Test readdedDevice handles empty address list."""
     rpc_functions, mock_server = _create_mock_server()
     mock_entry = _create_mock_central_entry()
-    mock_server.get_central_entry.return_value = mock_entry
+    mock_server.resolve_callback_id.return_value = (mock_entry, "test-interface")
 
-    await rpc_functions.readdedDevice("test-interface", [])
+    await rpc_functions.readdedDevice("callback-id", [])
+    await _finish_tasks(rpc_functions=rpc_functions)
 
     # Should not call readd_device with empty list
     mock_entry.central.device_coordinator.readd_device.assert_not_called()
@@ -546,11 +524,11 @@ async def test_rpc_functions_readded_device_empty_addresses():
 async def test_rpc_functions_replace_device_no_central_entry():
     """Test replaceDevice does nothing when no central entry found."""
     rpc_functions, mock_server = _create_mock_server()
-    mock_server.get_central_entry.return_value = None
+    mock_server.resolve_callback_id.return_value = None
 
     await rpc_functions.replaceDevice("unknown-interface", "OLD_ADDR", "NEW_ADDR")
 
-    mock_server.get_central_entry.assert_called_with(interface_id="unknown-interface")
+    mock_server.resolve_callback_id.assert_called_with(callback_id="unknown-interface")
     # No exception should be raised
 
 
@@ -558,11 +536,11 @@ async def test_rpc_functions_replace_device_no_central_entry():
 async def test_rpc_functions_update_device_no_central_entry():
     """Test updateDevice does nothing when no central entry found."""
     rpc_functions, mock_server = _create_mock_server()
-    mock_server.get_central_entry.return_value = None
+    mock_server.resolve_callback_id.return_value = None
 
     await rpc_functions.updateDevice("unknown-interface", "ADDR1", 0)
 
-    mock_server.get_central_entry.assert_called_with(interface_id="unknown-interface")
+    mock_server.resolve_callback_id.assert_called_with(callback_id="unknown-interface")
     # No exception should be raised
 
 
@@ -571,12 +549,13 @@ async def test_rpc_functions_update_device_unknown_hint():
     """Test updateDevice ignores unknown hint values."""
     rpc_functions, mock_server = _create_mock_server()
     mock_entry = _create_mock_central_entry()
-    mock_server.get_central_entry.return_value = mock_entry
+    mock_server.resolve_callback_id.return_value = (mock_entry, "test-interface")
 
     # Unknown hint value (not 0 or 1)
-    await rpc_functions.updateDevice("test-interface", "ADDR1", 99)
+    await rpc_functions.updateDevice("callback-id", "ADDR1", 99)
+    await _finish_tasks(rpc_functions=rpc_functions)
 
-    mock_server.get_central_entry.assert_called_with(interface_id="test-interface")
+    mock_server.resolve_callback_id.assert_called_with(callback_id="callback-id")
     # Neither update_device nor refresh_device_link_peers should be called
     mock_entry.central.device_coordinator.update_device.assert_not_called()
     mock_entry.central.device_coordinator.refresh_device_link_peers.assert_not_called()
@@ -587,10 +566,11 @@ async def test_rpc_functions_update_device_firmware_with_channel_address():
     """Test updateDevice extracts device address from channel address for firmware updates."""
     rpc_functions, mock_server = _create_mock_server()
     mock_entry = _create_mock_central_entry()
-    mock_server.get_central_entry.return_value = mock_entry
+    mock_server.resolve_callback_id.return_value = (mock_entry, "test-interface")
 
     # Channel address with hint=0 (firmware)
-    await rpc_functions.updateDevice("test-interface", "ADDR1:5", 0)
+    await rpc_functions.updateDevice("callback-id", "ADDR1:5", 0)
+    await _finish_tasks(rpc_functions=rpc_functions)
 
     mock_entry.central.device_coordinator.update_device.assert_called_once()
     call_args = mock_entry.central.device_coordinator.update_device.call_args
@@ -603,10 +583,11 @@ async def test_rpc_functions_update_device_links_with_device_address():
     """Test updateDevice works with device address for link updates."""
     rpc_functions, mock_server = _create_mock_server()
     mock_entry = _create_mock_central_entry()
-    mock_server.get_central_entry.return_value = mock_entry
+    mock_server.resolve_callback_id.return_value = (mock_entry, "test-interface")
 
     # Device address (no colon) with hint=1 (links)
-    await rpc_functions.updateDevice("test-interface", "ADDR1", 1)
+    await rpc_functions.updateDevice("callback-id", "ADDR1", 1)
+    await _finish_tasks(rpc_functions=rpc_functions)
 
     mock_entry.central.device_coordinator.refresh_device_link_peers.assert_called_once()
     call_args = mock_entry.central.device_coordinator.refresh_device_link_peers.call_args
@@ -710,23 +691,25 @@ async def test_server_add_central_twice():
 
 
 @pytest.mark.asyncio
-async def test_server_get_central_entry():
-    """Test getting central entry by interface_id."""
+async def test_server_resolve_callback_id():
+    """A callback id leads to the central and the interface id."""
     server = AsyncXmlRpcServer(ip_addr="127.0.0.1", port=0)
 
     mock_central = MagicMock()
     mock_central.name = "test-central"
     mock_central.client_coordinator.has_client.return_value = True
+    _use_plain_callback_ids(central=mock_central)
 
     server.add_central(central=mock_central)
 
-    entry = server.get_central_entry(interface_id="test-interface")
-    assert entry is not None
-    assert entry.central is mock_central
+    resolved = server.resolve_callback_id(callback_id="test-interface")
+    assert resolved is not None
+    assert resolved[0].central is mock_central
+    assert resolved[1] == "test-interface"
 
 
 @pytest.mark.asyncio
-async def test_server_get_central_entry_not_found():
+async def test_server_resolve_callback_id_not_found():
     """Test getting central entry when not found."""
     server = AsyncXmlRpcServer(ip_addr="127.0.0.1", port=0)
 
@@ -736,8 +719,7 @@ async def test_server_get_central_entry_not_found():
 
     server.add_central(central=mock_central)
 
-    entry = server.get_central_entry(interface_id="unknown-interface")
-    assert entry is None
+    assert server.resolve_callback_id(callback_id="unknown-interface") is None
 
 
 @pytest.mark.asyncio
@@ -928,53 +910,17 @@ async def test_server_health_check_endpoint():
             assert response.content_type == "application/json"
 
             data = await response.json()
-            assert data["status"] == "healthy"
-            assert data["started"] is True
-            assert data["centrals_count"] == 0
-            assert data["centrals"] == []
-            assert data["active_background_tasks"] == 0
-            assert data["request_count"] == 0
-            assert data["error_count"] == 0
-            assert "listen_address" in data
-    finally:
-        await server.stop()
-
-
-@pytest.mark.asyncio
-async def test_server_health_check_with_requests():
-    """Test health check shows request and error counts."""
-    server = AsyncXmlRpcServer(ip_addr="127.0.0.1", port=0)
-    await server.start()
-
-    try:
-        async with aiohttp.ClientSession() as session:
-            # Make a valid request
-            valid_xml = xmlrpc.client.dumps((), methodname="system.listMethods")
-            async with session.post(
-                f"http://127.0.0.1:{server.listen_port}/",
-                data=valid_xml.encode("utf-8"),
-                headers={"Content-Type": "text/xml"},
-            ) as response:
-                assert response.status == 200
-
-            # Make an invalid request (will cause error)
-            async with session.post(
-                f"http://127.0.0.1:{server.listen_port}/",
-                data=b"not valid xml",
-                headers={"Content-Type": "text/xml"},
-            ) as response:
-                assert response.status == 400
-
-            # Check health reflects the requests
-            async with session.get(f"http://127.0.0.1:{server.listen_port}/health") as response:
-                data = await response.json()
-                assert data["request_count"] == 2
-                assert data["error_count"] == 1
+            assert data == {"status": "healthy", "started": True}
     finally:
         await server.stop()
 
 
 # --- Integration Tests ---
+
+
+def _use_plain_callback_ids(*, central: MagicMock) -> None:
+    """Let a mock central register its interfaces with their interface ids."""
+    central.cache_coordinator.callback_id_store.get_interface_id.side_effect = lambda callback_id: callback_id
 
 
 class TestIntegration:
@@ -990,6 +936,7 @@ class TestIntegration:
             mock_central = MagicMock()
             mock_central.name = "test-central"
             mock_central.client_coordinator.has_client.return_value = True
+            _use_plain_callback_ids(central=mock_central)
 
             # Track coordinator calls
             event_calls: list[dict] = []
@@ -1043,6 +990,7 @@ class TestIntegration:
             mock_central = MagicMock()
             mock_central.name = "test-central"
             mock_central.client_coordinator.has_client.return_value = True
+            _use_plain_callback_ids(central=mock_central)
 
             # Create a slow handler
             async def slow_event(*args, **kwargs):
@@ -1090,6 +1038,7 @@ class TestIntegration:
             mock_central = MagicMock()
             mock_central.name = "test-central"
             mock_central.client_coordinator.has_client.return_value = True
+            _use_plain_callback_ids(central=mock_central)
 
             event_calls: list[dict] = []
 
@@ -1157,6 +1106,7 @@ class TestIntegration:
             async def track1(interface_id, channel_address, parameter, value):
                 central1_events.append(f"{interface_id}:{channel_address}")
 
+            _use_plain_callback_ids(central=mock_central1)
             mock_central1.event_coordinator.data_point_event = track1
 
             mock_central2 = MagicMock()
@@ -1168,6 +1118,7 @@ class TestIntegration:
             async def track2(interface_id, channel_address, parameter, value):
                 central2_events.append(f"{interface_id}:{channel_address}")
 
+            _use_plain_callback_ids(central=mock_central2)
             mock_central2.event_coordinator.data_point_event = track2
 
             server.add_central(central=mock_central1)
@@ -1212,6 +1163,7 @@ class TestStress:
             mock_central = MagicMock()
             mock_central.name = "test-central"
             mock_central.client_coordinator.has_client.return_value = True
+            _use_plain_callback_ids(central=mock_central)
 
             event_count = 0
             lock = asyncio.Lock()
@@ -1271,6 +1223,7 @@ class TestStress:
             mock_central = MagicMock()
             mock_central.name = "test-central"
             mock_central.client_coordinator.has_client.return_value = True
+            _use_plain_callback_ids(central=mock_central)
 
             event_count = 0
             lock = asyncio.Lock()
@@ -1328,6 +1281,7 @@ class TestStress:
             mock_central = MagicMock()
             mock_central.name = "test-central"
             mock_central.client_coordinator.has_client.return_value = True
+            _use_plain_callback_ids(central=mock_central)
 
             total_events = 0
             lock = asyncio.Lock()

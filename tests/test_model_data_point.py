@@ -24,6 +24,8 @@ from aiohomematic.store.visibility import check_ignore_parameters_is_clean
 from aiohomematic_test_support import const
 from aiohomematic_test_support.helper import get_prepared_custom_data_point
 
+from tests.helpers.backend_devices import deleted_at_backend
+
 TEST_DEVICES: set[str] = {"VCU2128127", "VCU3609622"}
 
 # pylint: disable=protected-access
@@ -84,9 +86,10 @@ class TestDataPointCallbacks:
         import asyncio
 
         await asyncio.sleep(0.1)
-        await central.device_coordinator.delete_devices(
-            interface_id=const.INTERFACE_ID, addresses=[switch.device.address]
-        )
+        with deleted_at_backend(central=central, interface_id=const.INTERFACE_ID, addresses=[switch.device.address]):
+            await central.device_coordinator.delete_devices(
+                interface_id=const.INTERFACE_ID, addresses=[switch.device.address]
+            )
         # Wait for async event bus publish to complete for delete events
         await asyncio.sleep(0.1)
         # Verify the system event mock received a DeviceLifecycleEvent
@@ -150,9 +153,10 @@ class TestDataPointCallbacks:
         import asyncio
 
         await asyncio.sleep(0.1)
-        await central.device_coordinator.delete_devices(
-            interface_id=const.INTERFACE_ID, addresses=[switch.device.address]
-        )
+        with deleted_at_backend(central=central, interface_id=const.INTERFACE_ID, addresses=[switch.device.address]):
+            await central.device_coordinator.delete_devices(
+                interface_id=const.INTERFACE_ID, addresses=[switch.device.address]
+            )
         # Wait for async event bus publish to complete for delete events
         await asyncio.sleep(0.1)
         # Verify the system event mock received a DeviceLifecycleEvent

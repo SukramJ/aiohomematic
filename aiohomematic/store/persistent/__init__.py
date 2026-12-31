@@ -11,6 +11,7 @@ paramset descriptions in JSON files inside a dedicated cache directory.
 Package structure
 -----------------
 - base: BasePersistentFile abstract base class
+- callback_id: CallbackIdStore for the ids used towards the backend
 - device: DeviceDescriptionRegistry for device/channel metadata
 - incident: IncidentStore for diagnostic incident snapshots
 - paramset: ParamsetDescriptionRegistry for parameter descriptions
@@ -24,6 +25,7 @@ Key behaviors
 
 Public API
 ----------
+- CallbackIdStore: Ids for the registration with the backend
 - DeviceDescriptionRegistry: Device and channel description storage
 - IncidentStore: Persistent diagnostic incident storage
 - ParamsetDescriptionRegistry: Paramset description storage
@@ -41,6 +43,7 @@ from slugify import slugify
 from aiohomematic.async_support import loop_check
 from aiohomematic.const import SUB_DIRECTORY_CACHE, SUB_DIRECTORY_SESSION
 from aiohomematic.store.persistent.base import get_file_name, get_file_path
+from aiohomematic.store.persistent.callback_id import CallbackIdStore
 from aiohomematic.store.persistent.device import DeviceDescriptionRegistry
 from aiohomematic.store.persistent.incident import IncidentStore
 from aiohomematic.store.persistent.paramset import ParamsetDescriptionRegistry
@@ -55,6 +58,7 @@ _FILE_NAME_INFIX: Final = "_homematic_"
 
 __all__ = [
     # Registries
+    "CallbackIdStore",
     "DeviceDescriptionRegistry",
     "IncidentStore",
     "ParamsetDescriptionRegistry",

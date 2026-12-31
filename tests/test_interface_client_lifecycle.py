@@ -95,6 +95,13 @@ class _FakeDeviceDescriptions:
         return self._device_descriptions.get(interface_id, {})
 
 
+class _FakeCallbackIdStore:
+    """Callback id store with a fixed suffix."""
+
+    def get_callback_id(self, *, interface_id: str) -> str:
+        return f"{interface_id}-suffix"
+
+
 class _FakeBackend:
     """Fake backend with configurable behavior for lifecycle testing."""
 
@@ -302,6 +309,7 @@ class _FakeCentral:
             data_cache=SimpleNamespace(add_data=lambda **kwargs: None),
             device_descriptions=self.device_descriptions,
             incident_store=None,
+            callback_id_store=_FakeCallbackIdStore(),
         )
 
     @property
@@ -651,6 +659,49 @@ class TestInterfaceClientCheckConnectionAvailability:
         assert check_call[1][1] is not None  # caller_id (token)
 
 
+class TestInterfaceClientCallbackId:
+    """Test the id used towards the backend."""
+
+    @pytest.mark.asyncio
+    async def test_first_registration_replaces_a_previous_one(self) -> None:
+        """The callback URL is released once, before the first registration."""
+        backend = _FakeBackend()
+        client = _create_interface_client(_FakeCentral(), backend)
+        await client.init_client()
+        await client.release_callback_url()
+        await client.release_callback_url()
+        await client.init_proxy()
+        calls = [(name, args) for name, args in backend.calls if name in ("deinit_proxy", "init_proxy")]
+        init_url = calls[0][1]
+        assert calls == [
+            ("deinit_proxy", init_url),
+            ("init_proxy", (init_url, f"{client.interface_id}-suffix")),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_ping_carries_the_callback_id(self) -> None:
+        """The backend gets the callback id, never the plain interface id."""
+        backend = _FakeBackend()
+        client = _create_interface_client(_FakeCentral(), backend)
+        await client.init_client()
+        await client.check_connection_availability(handle_ping_pong=False)
+        await client.init_proxy()
+        await client.check_connection_availability(handle_ping_pong=True)
+        caller_ids = [args[1] for name, args in backend.calls if name == "check_connection"]
+        callback_id = f"{client.interface_id}-suffix"
+        assert caller_ids[0] == callback_id
+        assert caller_ids[1].startswith(f"{callback_id}#")
+
+    @pytest.mark.asyncio
+    async def test_registration_without_answer_to_the_release(self) -> None:
+        """A failed release does not prevent the registration."""
+        backend = _FakeBackend()
+        backend._deinit_proxy_should_fail = True
+        client = _create_interface_client(_FakeCentral(), backend)
+        await client.init_client()
+        assert await client.init_proxy() is ProxyInitState.INIT_SUCCESS
+
+
 class TestInterfaceClientIsCallbackAlive:
     """Test is_callback_alive method."""
 
@@ -677,6 +728,17 @@ class TestInterfaceClientIsCallbackAlive:
         result = client.is_callback_alive()
 
         assert result is False
+
+    def test_is_callback_alive_pings_unanswered(self) -> None:
+        """Events alone are not enough when the pings stay unanswered."""
+        central = _FakeCentral()
+        central._last_event_monotonic = time.monotonic()
+        client = _create_interface_client(central, _FakeBackend())
+        client.ping_pong_tracker.handle_send_ping(ping_token="token")
+        assert client.is_callback_alive() is True
+
+        client.ping_pong_tracker._unanswered_since = time.monotonic() - 600
+        assert client.is_callback_alive() is False
 
     def test_is_callback_alive_publishes_event_on_transition(self) -> None:
         """is_callback_alive should publish SystemStatusChangedEvent when state changes."""
@@ -1083,6 +1145,7 @@ class _ExtendedFakeCentral(_FakeCentral):
             data_cache=self._tracking_data_cache,
             device_descriptions=self.device_descriptions,
             incident_store=None,
+            callback_id_store=_FakeCallbackIdStore(),
         )
 
     @property

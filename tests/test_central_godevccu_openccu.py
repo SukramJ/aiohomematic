@@ -11,6 +11,8 @@ from aiohomematic.model.generic import GenericDataPoint
 from aiohomematic.property_decorators import get_hm_property_names
 from aiohomematic_test_support import const
 
+from tests.helpers.backend_devices import deleted_at_backend
+
 # pylint: disable=protected-access
 
 pytestmark = [
@@ -176,9 +178,10 @@ class TestCentralGoDevCCUOpenCCU:
 
         assert len(central.device_registry.devices) == 401
         virtual_remotes = ["VCU4264293", "VCU0000057", "VCU0000001"]
-        await central.device_coordinator.delete_devices(
-            interface_id=const.OPENCCU_INTERFACE_ID, addresses=virtual_remotes
-        )
+        with deleted_at_backend(central=central, interface_id=const.OPENCCU_INTERFACE_ID, addresses=virtual_remotes):
+            await central.device_coordinator.delete_devices(
+                interface_id=const.OPENCCU_INTERFACE_ID, addresses=virtual_remotes
+            )
         assert len(central.device_registry.devices) == 398
         del_addresses = list(
             central.cache_coordinator.device_descriptions.get_device_descriptions(
@@ -186,8 +189,9 @@ class TestCentralGoDevCCUOpenCCU:
             )
         )
         del_addresses = [adr for adr in del_addresses if ADDRESS_SEPARATOR not in adr]
-        await central.device_coordinator.delete_devices(
-            interface_id=const.OPENCCU_INTERFACE_ID, addresses=del_addresses
-        )
+        with deleted_at_backend(central=central, interface_id=const.OPENCCU_INTERFACE_ID, addresses=del_addresses):
+            await central.device_coordinator.delete_devices(
+                interface_id=const.OPENCCU_INTERFACE_ID, addresses=del_addresses
+            )
         assert len(central.device_registry.devices) == 0
         assert len(central.query_facade.get_data_points(exclude_no_create=False)) == 0

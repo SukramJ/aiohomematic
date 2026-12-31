@@ -51,7 +51,7 @@ class TestIpIrrigationValve:
 
         await valve.close()
         assert valve.value is False
-        assert valve.group_value is False
+        assert valve.group_value is None
         await valve.open()
         assert mock_client.method_calls[-1] == call.set_value(
             channel_address="VCU8976407:4",

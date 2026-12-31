@@ -74,8 +74,8 @@ class BaseCustomDpLock(CustomDataPoint, LockDataPointProtocol):
 
     @property
     @abstractmethod
-    def is_locked(self) -> bool:
-        """Return true if lock is on."""
+    def is_locked(self) -> bool | None:
+        """Return true if lock is on, or None if the state is not known."""
 
     @property
     def is_locking(self) -> bool | None:
@@ -150,9 +150,11 @@ class CustomDpIpLock(BaseCustomDpLock):
         return self._dp_error.value is True
 
     @property
-    def is_locked(self) -> bool:
-        """Return true if lock is on."""
-        return self._dp_lock_state.value == LockState.LOCKED
+    def is_locked(self) -> bool | None:
+        """Return true if lock is on, or None if the state is not known."""
+        if (lock_state := self._dp_lock_state.value) is None:
+            return None
+        return lock_state == LockState.LOCKED
 
     @property
     def is_locking(self) -> bool | None:
@@ -236,9 +238,9 @@ class CustomDpButtonLock(BaseCustomDpLock):
         return "BUTTON_LOCK"
 
     @property
-    def is_locked(self) -> bool:
-        """Return true if lock is on."""
-        return self._dp_button_lock.value is True
+    def is_locked(self) -> bool | None:
+        """Return true if lock is on, or None if the state is not known."""
+        return self._dp_button_lock.value
 
     @bind_collector(priority=CommandPriority.CRITICAL)
     async def lock(self, *, collector: CallParameterCollector | None = None) -> None:
@@ -278,9 +280,11 @@ class CustomDpRfLock(BaseCustomDpLock):
         return self._dp_error.value is not None and self._dp_error.value != _LockError.NO_ERROR
 
     @property
-    def is_locked(self) -> bool:
-        """Return true if lock is on."""
-        return self._dp_state.value is not True
+    def is_locked(self) -> bool | None:
+        """Return true if lock is on, or None if the state is not known."""
+        if (is_unlocked := self._dp_state.value) is None:
+            return None
+        return not is_unlocked
 
     @property
     def is_locking(self) -> bool | None:

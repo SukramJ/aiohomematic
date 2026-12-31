@@ -3,6 +3,7 @@
 """Module for data points implemented using the number category."""
 
 import logging
+import math
 from typing import Final
 
 from aiohomematic import i18n
@@ -24,17 +25,22 @@ class SysvarDpNumber(GenericSysvarDataPoint):
     @inspector
     async def send_variable(self, *, value: float) -> None:
         """Set the value of the data_point."""
-        if value is not None and self.max is not None and self.min is not None:
-            if self.min <= float(value) <= self.max:
+        if value is not None and ((self.max is not None and self.min is not None) or not math.isfinite(float(value))):
+            if self._is_in_range(value=float(value)):
                 await super().send_variable(value=value)
             else:
                 _LOGGER.error(
                     i18n.tr(
                         key="exception.model.hub.number.invalid_value",
-                        value=value,
                         min=self.min,
                         max=self.max,
                     )
                 )
             return
         await super().send_variable(value=value)
+
+    def _is_in_range(self, *, value: float) -> bool:
+        """Return if the value is a finite number within the limits."""
+        return (
+            math.isfinite(value) and (self.min is None or self.min <= value) and (self.max is None or value <= self.max)
+        )

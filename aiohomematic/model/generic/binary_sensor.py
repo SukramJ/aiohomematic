@@ -20,9 +20,3 @@ class DpBinarySensor(GenericDataPoint[bool | None, bool]):
     __slots__ = ()
 
     _category = DataPointCategory.BINARY_SENSOR
-
-    def _get_value(self) -> bool | None:
-        """Return the value for readings."""
-        if self._value is not None:
-            return self._value
-        return self._default

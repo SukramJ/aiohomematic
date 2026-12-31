@@ -508,7 +508,7 @@ class TestValueConversion:
         assert convert_value(value="true", target_type=ParameterType.BOOL, value_list=None) is True
         assert convert_value(value=1, target_type=ParameterType.BOOL, value_list=("CLOSED", "OPEN")) is True
         assert convert_value(value=0, target_type=ParameterType.BOOL, value_list=("CLOSED", "OPEN")) is False
-        assert convert_value(value=2, target_type=ParameterType.BOOL, value_list=("CLOSED", "OPEN")) is False
+        assert convert_value(value=2, target_type=ParameterType.BOOL, value_list=("CLOSED", "OPEN")) is None
         assert convert_value(value="0.1", target_type=ParameterType.FLOAT, value_list=None) == 0.1
         assert convert_value(value="1", target_type=ParameterType.INTEGER, value_list=None) == 1
         assert convert_value(value="test", target_type=ParameterType.STRING, value_list=None) == "test"

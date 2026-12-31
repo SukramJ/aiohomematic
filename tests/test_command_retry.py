@@ -10,7 +10,7 @@ from xmlrpc.client import Fault as XmlRpcFault
 import pytest
 
 from aiohomematic.client import CommandPriority, CommandRetryHandler
-from aiohomematic.client.command_retry import CommandRetryMetrics, _get_fault_code, is_retryable
+from aiohomematic.client.command_retry import CommandRetryMetrics, PendingCommand, _get_fault_code, is_retryable
 from aiohomematic.const import DataPointKey, ParamsetKey, TimeoutConfig
 from aiohomematic.exceptions import (
     AuthFailure,
@@ -130,6 +130,15 @@ class TestGetFaultCode:
     def test_no_cause(self) -> None:
         """Test exception without cause returns None."""
         assert _get_fault_code(exc=ClientException("error")) is None
+
+
+def _register_retry(*, handler: CommandRetryHandler, dpk: DataPointKey) -> PendingCommand:
+    """Register a command that is being retried."""
+    command = handler.register_command(
+        channel_address=dpk.channel_address, paramset_key=dpk.paramset_key, parameters=frozenset({dpk.parameter})
+    )
+    command.is_retryable = True
+    return command
 
 
 # =============================================================================
@@ -920,15 +929,14 @@ class TestPurgeCancellation:
             event_bus=_make_event_bus(),
         )
         dpk = _make_dpk(parameter="LEVEL")
-        cancel_event = asyncio.Event()
-        handler._active_retries[dpk] = cancel_event
+        command = _register_retry(handler=handler, dpk=dpk)
 
         assert handler.active_retry_count == 1
 
         cancelled = handler.cancel_retries_for_device(device_address="VCU0000001")
         assert cancelled == 1
         assert handler.active_retry_count == 0
-        assert cancel_event.is_set()
+        assert command.superseded.is_set()
         assert handler.metrics.cancelled_retries == 1
 
     def test_purge_does_not_cancel_other_devices(self) -> None:
@@ -950,16 +958,14 @@ class TestPurgeCancellation:
             paramset_key=ParamsetKey.VALUES,
             parameter="STATE",
         )
-        event1 = asyncio.Event()
-        event2 = asyncio.Event()
-        handler._active_retries[dpk1] = event1
-        handler._active_retries[dpk2] = event2
+        command1 = _register_retry(handler=handler, dpk=dpk1)
+        command2 = _register_retry(handler=handler, dpk=dpk2)
 
         cancelled = handler.cancel_retries_for_device(device_address="VCU0000001")
         assert cancelled == 1
         assert handler.active_retry_count == 1
-        assert event1.is_set()
-        assert not event2.is_set()
+        assert command1.superseded.is_set()
+        assert not command2.superseded.is_set()
 
     def test_purge_does_not_match_prefix_of_other_device(self) -> None:
         """Test that VCU000000 does not cancel VCU0000001:1."""
@@ -974,12 +980,11 @@ class TestPurgeCancellation:
             paramset_key=ParamsetKey.VALUES,
             parameter="LEVEL",
         )
-        event = asyncio.Event()
-        handler._active_retries[dpk] = event
+        command = _register_retry(handler=handler, dpk=dpk)
 
         cancelled = handler.cancel_retries_for_device(device_address="VCU000000")
         assert cancelled == 0
-        assert not event.is_set()
+        assert not command.superseded.is_set()
 
 
 # =============================================================================
@@ -999,16 +1004,14 @@ class TestInterfaceCancellation:
         )
         dpk1 = _make_dpk(parameter="LEVEL")
         dpk2 = _make_dpk(parameter="STATE")
-        event1 = asyncio.Event()
-        event2 = asyncio.Event()
-        handler._active_retries[dpk1] = event1
-        handler._active_retries[dpk2] = event2
+        command1 = _register_retry(handler=handler, dpk=dpk1)
+        command2 = _register_retry(handler=handler, dpk=dpk2)
 
         cancelled = handler.cancel_retries_for_interface()
         assert cancelled == 2
         assert handler.active_retry_count == 0
-        assert event1.is_set()
-        assert event2.is_set()
+        assert command1.superseded.is_set()
+        assert command2.superseded.is_set()
         assert handler.metrics.cancelled_retries == 2
 
     def test_cancel_dpk_twice_counts_once(self) -> None:
@@ -1019,8 +1022,7 @@ class TestInterfaceCancellation:
             event_bus=_make_event_bus(),
         )
         dpk = _make_dpk()
-        event = asyncio.Event()
-        handler._active_retries[dpk] = event
+        _register_retry(handler=handler, dpk=dpk)
 
         assert handler.cancel_retries_for_dpk(dpk=dpk) == 1
         assert handler.metrics.cancelled_retries == 1
@@ -1295,11 +1297,11 @@ class TestWaitForRecoveryCancellation:
 
 
 class TestActiveRetryTracking:
-    """Tests for _active_retries registration and cleanup."""
+    """Tests for registration and cleanup of pending commands."""
 
     @pytest.mark.asyncio
     async def test_cleanup_after_exhaustion(self) -> None:
-        """Test that _active_retries is cleaned up after retry exhaustion."""
+        """Test that the pending command is released after retry exhaustion."""
         handler = CommandRetryHandler(
             interface_id="test",
             timeout_config=TimeoutConfig(),
@@ -1311,11 +1313,11 @@ class TestActiveRetryTracking:
         with pytest.raises(TimeoutError):
             await handler.execute_with_retry(operation=operation, dpk=dpk)
         assert handler.active_retry_count == 0
-        assert dpk not in handler._active_retries
+        assert handler._pending_commands == []
 
     @pytest.mark.asyncio
     async def test_cleanup_after_non_retryable_error(self) -> None:
-        """Test that _active_retries is cleaned up after non-retryable error."""
+        """Test that the pending command is released after non-retryable error."""
         handler = CommandRetryHandler(
             interface_id="test",
             timeout_config=TimeoutConfig(),
@@ -1330,7 +1332,7 @@ class TestActiveRetryTracking:
 
     @pytest.mark.asyncio
     async def test_cleanup_after_success(self) -> None:
-        """Test that _active_retries is cleaned up after successful retry."""
+        """Test that the pending command is released after successful retry."""
         handler = CommandRetryHandler(
             interface_id="test",
             timeout_config=TimeoutConfig(),
@@ -1342,11 +1344,11 @@ class TestActiveRetryTracking:
         result = await handler.execute_with_retry(operation=operation, dpk=dpk)
         assert result == "ok"
         assert handler.active_retry_count == 0
-        assert dpk not in handler._active_retries
+        assert handler._pending_commands == []
 
     @pytest.mark.asyncio
     async def test_no_registration_when_retry_disabled(self) -> None:
-        """Test that retry=False does not register in _active_retries."""
+        """Test that retry=False does not count as an active retry."""
         handler = CommandRetryHandler(
             interface_id="test",
             timeout_config=TimeoutConfig(),
@@ -1360,7 +1362,7 @@ class TestActiveRetryTracking:
 
     @pytest.mark.asyncio
     async def test_retry_registered_during_execution(self) -> None:
-        """Test that a retry is registered in _active_retries during the sleep phase."""
+        """Test that a retry is registered during the sleep phase."""
         handler = CommandRetryHandler(
             interface_id="test",
             timeout_config=TimeoutConfig(

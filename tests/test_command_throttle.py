@@ -835,11 +835,10 @@ class TestQueuePurgeIntegration:
                     priority=CommandPriority.HIGH,
                 )
             )
-            await asyncio.sleep(0.2)  # Let tasks enqueue + worker pop one
+            await asyncio.sleep(0.2)  # Let tasks enqueue
 
-            # Worker popped 1 command (throttle delay), 2 remain in queue.
-            # All 3 are still incomplete (waiting for throttle permission).
-            assert throttle.queue_size == 2, "Two commands should remain in queue"
+            # All 3 stay in the queue during the throttle delay, so each can still be purged.
+            assert throttle.queue_size == 3, "Three commands should remain in queue"
             assert not queued_cmd_1.done() or not queued_cmd_2.done(), "Commands should be waiting"
 
             # ── PHASE 3: STOP command (CRITICAL + purge) ─────────────────
@@ -859,15 +858,15 @@ class TestQueuePurgeIntegration:
             # STOP bypassed the queue entirely
             assert throttle.critical_count == 1, "STOP should be counted as CRITICAL"
 
-            # 2 queued movement commands were purged
-            assert throttle.purged_count == 2, "Both queued movements should be purged"
+            # 3 queued movement commands were purged
+            assert throttle.purged_count == 3, "All queued movements should be purged"
             assert throttle.queue_size == 0, "Queue should be empty after purge"
 
             # Purged tasks complete with empty result
             # (InterfaceClient catches CommandSupersededError → returns set())
             await asyncio.sleep(0.05)
             done_cmds = [cmd for cmd in (queued_cmd_1, queued_cmd_2, queued_cmd_3) if cmd.done()]
-            assert len(done_cmds) == 2, "2 of 3 queued commands should be resolved (purged)"
+            assert len(done_cmds) == 3, "All queued commands should be resolved (purged)"
             for cmd in done_cmds:
                 assert await cmd == set(), "Purged command returns empty set"
 
@@ -999,8 +998,8 @@ class TestQueuePurgeIntegration:
             queued_tasks.append(group2_cmd)
             await asyncio.sleep(0.2)
 
-            # Worker popped 1 command, 2 remain in queue
-            assert throttle.queue_size == 2, "Two commands should remain in queue"
+            # All 3 stay in the queue during the throttle delay
+            assert throttle.queue_size == 3, "Three commands should remain in queue"
 
             # ── STOP on group 1 only ─────────────────────────────────────
             await client.set_value(
@@ -1014,9 +1013,9 @@ class TestQueuePurgeIntegration:
             )
 
             # ── Verify: group 1 purged, group 2 untouched ───────────────
-            # Only the group 1 command (VCU0000001:3) was purged.
+            # Only the group 1 commands were purged.
             # The group 2 command (VCU0000001:7) remains.
-            assert throttle.purged_count == 1, "Only group 1 command should be purged"
+            assert throttle.purged_count == 2, "Only group 1 commands should be purged"
             assert throttle.queue_size == 1, "Group 2 command should remain in queue"
 
             # Group 2 command is still waiting for its turn

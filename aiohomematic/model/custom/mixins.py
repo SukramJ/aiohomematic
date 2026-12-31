@@ -124,6 +124,15 @@ class StateChangeTimerMixin:
     # value is expected for is_state_change_for_on_off but not declared here
     # to avoid interfering with subclasses that don't need it
 
+    @staticmethod
+    def get_on_off_target(**kwargs: Unpack[StateChangeArgs]) -> bool | None:
+        """Return the state requested by on/off kwargs, or None without them."""
+        if kwargs.get(StateChangeArg.ON) is not None:
+            return True
+        if kwargs.get(StateChangeArg.OFF) is not None:
+            return False
+        return None
+
     def is_state_change_for_on_off(self, **kwargs: Unpack[StateChangeArgs]) -> bool:
         """
         Check if the state changes due to on/off kwargs with timer consideration.

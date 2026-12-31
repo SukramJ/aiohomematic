@@ -78,7 +78,7 @@ class TestCustomDpCover:
         assert cover.capabilities.stop is True
         assert cover.capabilities.vent is False
         assert cover.current_position == 0
-        assert cover.is_closed is True
+        assert cover.is_closed is None
         await cover.set_position(position=81)
         assert cover.service_method_names == (
             "close",
@@ -468,7 +468,7 @@ class TestCustomDpWindowDrive:
         assert cover.capabilities is COVER_CAPABILITIES
         assert cover.current_position == 0
         assert cover._group_level == _WD_CLOSED_LEVEL
-        assert cover.is_closed is True
+        assert cover.is_closed is None
         await cover.set_position(position=81)
         assert mock_client.method_calls[-1] == call.set_value(
             channel_address="VCU0000350:1",
@@ -1067,7 +1067,7 @@ class TestCustomDpIpBlind:
 
         assert cover.current_position == 0
         assert cover.operation_mode == "SHUTTER"
-        assert cover.is_closed is True
+        assert cover.is_closed is None
         await cover.set_position(position=81)
         assert mock_client.method_calls[-1] == call.set_value(
             channel_address="VCU7807849:14",
@@ -1571,7 +1571,6 @@ class TestCustomDpGarage:
             paramset_key=ParamsetKey.VALUES,
             parameter="DOOR_COMMAND",
             value=GarageDoorCommand.OPEN,
-            wait_for_callback=WAIT_FOR_CALLBACK,
             priority=CommandPriority.HIGH,
             retry=True,
         )
@@ -1585,7 +1584,6 @@ class TestCustomDpGarage:
             paramset_key=ParamsetKey.VALUES,
             parameter="DOOR_COMMAND",
             value=GarageDoorCommand.CLOSE,
-            wait_for_callback=WAIT_FOR_CALLBACK,
             priority=CommandPriority.HIGH,
             retry=True,
         )
@@ -1600,7 +1598,6 @@ class TestCustomDpGarage:
             paramset_key=ParamsetKey.VALUES,
             parameter="DOOR_COMMAND",
             value=GarageDoorCommand.PARTIAL_OPEN,
-            wait_for_callback=WAIT_FOR_CALLBACK,
             priority=CommandPriority.HIGH,
             retry=True,
         )
@@ -1615,7 +1612,6 @@ class TestCustomDpGarage:
             paramset_key=ParamsetKey.VALUES,
             parameter="DOOR_COMMAND",
             value=GarageDoorCommand.CLOSE,
-            wait_for_callback=WAIT_FOR_CALLBACK,
             priority=CommandPriority.HIGH,
             retry=True,
         )
@@ -1630,7 +1626,6 @@ class TestCustomDpGarage:
             paramset_key=ParamsetKey.VALUES,
             parameter="DOOR_COMMAND",
             value=GarageDoorCommand.OPEN,
-            wait_for_callback=WAIT_FOR_CALLBACK,
             priority=CommandPriority.HIGH,
             retry=True,
         )
@@ -1681,6 +1676,8 @@ class TestCustomDpGarage:
         await central.event_coordinator.data_point_event(
             interface_id=const.INTERFACE_ID, channel_address="VCU3574044:1", parameter="DOOR_STATE", value=0
         )
+        # A report does not settle the last command to another state, so a different command is always sent once.
+        await cover.close()
         call_count = len(mock_client.method_calls)
         await cover.close()
         assert call_count == len(mock_client.method_calls)
@@ -1688,6 +1685,7 @@ class TestCustomDpGarage:
         await central.event_coordinator.data_point_event(
             interface_id=const.INTERFACE_ID, channel_address="VCU3574044:1", parameter="DOOR_STATE", value=1
         )
+        await cover.open()
         call_count = len(mock_client.method_calls)
         await cover.open()
         assert call_count == len(mock_client.method_calls)
@@ -1695,6 +1693,7 @@ class TestCustomDpGarage:
         await central.event_coordinator.data_point_event(
             interface_id=const.INTERFACE_ID, channel_address="VCU3574044:1", parameter="DOOR_STATE", value=2
         )
+        await cover.vent()
         call_count = len(mock_client.method_calls)
         await cover.vent()
         assert call_count == len(mock_client.method_calls)
@@ -1729,7 +1728,6 @@ class TestCustomDpGarage:
             paramset_key=ParamsetKey.VALUES,
             parameter="DOOR_COMMAND",
             value=GarageDoorCommand.OPEN,
-            wait_for_callback=WAIT_FOR_CALLBACK,
             priority=CommandPriority.HIGH,
             retry=True,
         )
@@ -1743,7 +1741,6 @@ class TestCustomDpGarage:
             paramset_key=ParamsetKey.VALUES,
             parameter="DOOR_COMMAND",
             value=GarageDoorCommand.CLOSE,
-            wait_for_callback=WAIT_FOR_CALLBACK,
             priority=CommandPriority.HIGH,
             retry=True,
         )
@@ -1758,7 +1755,6 @@ class TestCustomDpGarage:
             paramset_key=ParamsetKey.VALUES,
             parameter="DOOR_COMMAND",
             value=GarageDoorCommand.PARTIAL_OPEN,
-            wait_for_callback=WAIT_FOR_CALLBACK,
             priority=CommandPriority.HIGH,
             retry=True,
         )
@@ -1773,7 +1769,6 @@ class TestCustomDpGarage:
             paramset_key=ParamsetKey.VALUES,
             parameter="DOOR_COMMAND",
             value=GarageDoorCommand.CLOSE,
-            wait_for_callback=WAIT_FOR_CALLBACK,
             priority=CommandPriority.HIGH,
             retry=True,
         )
@@ -1788,7 +1783,6 @@ class TestCustomDpGarage:
             paramset_key=ParamsetKey.VALUES,
             parameter="DOOR_COMMAND",
             value=GarageDoorCommand.OPEN,
-            wait_for_callback=WAIT_FOR_CALLBACK,
             priority=CommandPriority.HIGH,
             retry=True,
         )

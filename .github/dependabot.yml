@@ -31,20 +31,50 @@ updates:
           - "python-typing-update"
           - "ruff"
           - "yamllint"
+          - "zizmor"
       # Group all test dependencies together
       test-dependencies:
         patterns:
           - "pytest*"
           - "mypy"
           - "pylint"
-      # Group all production dependencies together
+      # Group what builds the release (requirements_release.txt) together
+      release-tools:
+        patterns:
+          - "build"
+          - "packaging"
+          - "pyproject-hooks"
+          - "setuptools"
+      # Group all production dependencies together. openccu-data stays out: it
+      # gets a pull request of its own, which waits for the owner.
       prod-dependencies:
         patterns:
           - "aiohttp"
-          - "openccu-data"
           - "orjson"
           - "pydantic"
           - "python-slugify"
+
+  # Update what docs.yml builds the documentation with, in one pull request
+  - package-ecosystem: "pip"
+    directory: "/.github/requirements"
+    cooldown:
+      default-days: 7
+    schedule:
+      interval: "monthly"
+      time: "04:00"
+      timezone: "Europe/Berlin"
+    reviewers:
+      - "SukramJ"
+    labels:
+      - "dependencies"
+      - "python"
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+    groups:
+      docs-build:
+        patterns:
+          - "*"
 
   # Update GitHub Actions
   - package-ecosystem: "github-actions"

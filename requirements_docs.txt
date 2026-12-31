@@ -1,4 +1,6 @@
 # MkDocs Documentation Dependencies (GitHub Pages)
+# docs.yml installs the pinned set in .github/requirements/docs.txt, which is
+# made from this file.
 mkdocs-material>=9.8.3
 mkdocs-minify-plugin>=0.8.0
 mkdocs-static-i18n>=1.3.1
@@ -6,3 +8,5 @@ pymdown-extensions>=14.1
 pillow>=13.0.0
 cairosvg>=2.9.1
 mkdocs-redirects>=1.2.3
+mkdocstrings[python]
+linkchecker

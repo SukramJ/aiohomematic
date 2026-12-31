@@ -647,7 +647,7 @@ class TestSecretsInOutput:
         await client.download_backup()
 
         async def loop(request: web.Request) -> web.Response:
-            raise web.HTTPFound(location=str(request.rel_url))
+            raise web.HTTPFound(location="/loop")
 
         async with _server(get=loop) as url:
             other = _client(aiohttp_session, url=url)

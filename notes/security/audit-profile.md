@@ -37,12 +37,12 @@ Home Assistant process, as part of homematicip_local.
 | ---------------------------------------- | ------------ | ------------------------------------------------- | --------------------------------------- |
 | XML-RPC callback server, `/` and `/RPC2` | on, one port | known interface id, size of a request, task limit | `central/rpc_server.py`                 |
 | `GET /health` on the same port           | on           | none                                              | `central/rpc_server.py`                 |
-| Answers of the XML-RPC interfaces        | on           | timeout                                           | `client/rpc_proxy.py`                   |
-| Answers of the JSON-RPC API              | on           | timeout, repair of control characters             | `client/json_rpc.py`                    |
-| Values and names put into ReGa scripts   | on           | escaped for a string literal                      | `client/json_rpc.py`, `rega_scripts/`   |
-| Backup and firmware download             | on call      | a session of the CCU                              | `client/json_rpc.py`                    |
-| Caches on disk                           | on           | key made from a slug, atomic write                | `store/storage.py`, `store/persistent/` |
-| Session recorder                         | off          | started by the consumer, ends by time             | `store/persistent/session.py`           |
+| Answers of the XML-RPC interfaces        | on           | timeout, limit of size and total time             | `client/rpc_proxy.py`                   |
+| Answers of the JSON-RPC API              | on           | timeout, limit of size, one redirect to HTTPS     | `client/json_rpc.py`                    |
+| Values and names put into ReGa scripts   | on           | escaped, control characters refused               | `client/json_rpc.py`, `rega_scripts/`   |
+| Backup and firmware download             | on call      | a session of the CCU, limit of size               | `client/json_rpc.py`                    |
+| Caches on disk                           | on           | key made from a slug, atomic private write        | `store/storage.py`, `store/persistent/` |
+| Session recorder                         | off          | started by the consumer, ends after 600 s         | `store/persistent/session.py`           |
 | Detection of a backend                   | on call      | timeouts                                          | `backend_detection.py`                  |
 
 ## Outbound connections
@@ -53,7 +53,8 @@ Home Assistant process, as part of homematicip_local.
 | JSON-RPC API and web pages | the same; session id after a login                    | `client/json_rpc.py`  |
 
 TLS is off by default, and so is the check of the certificate (`DEFAULT_TLS`,
-`DEFAULT_VERIFY_TLS` in `const.py`).
+`DEFAULT_VERIFY_TLS` in `const.py`). The start logs a warning for both. The
+detection of a backend tries TLS first.
 
 ## Expected from libraries
 
@@ -68,10 +69,11 @@ TLS is off by default, and so is the check of the certificate (`DEFAULT_TLS`,
 
 | Check                                                  | Covers                             | Does not cover                  |
 | ------------------------------------------------------ | ---------------------------------- | ------------------------------- |
-| CodeQL for Python                                      | data flow in the package           | workflows, the XML-RPC protocol |
+| CodeQL for Python and for the workflows                | data flow in package and workflows | the XML-RPC protocol            |
+| zizmor                                                 | known risky patterns in workflows  | the settings on GitHub          |
 | bandit, ruff, pylint, mypy through prek                | known risky calls, types           | behaviour towards a peer        |
 | `script/lint_rega_scripts.py`                          | the form of the ReGa scripts       | the values put into them        |
-| `tests/`, contract tests, runs against a simulated CCU | behaviour with well-formed traffic | hostile peers                   |
+| `tests/`, contract tests, runs against a simulated CCU | behaviour, limits and refusals     | a real CCU                      |
 
 ## Accepted by decision
 
@@ -79,6 +81,8 @@ TLS is off by default, and so is the check of the certificate (`DEFAULT_TLS`,
 | ----------------------------------------------------------------------------- | ------------------------------------ |
 | The callback protocol has no authentication                                   | protocol of the CCU                  |
 | The callback server may listen on every interface, because the CCU calls back | comment at `IP_ANY_V4` in `const.py` |
+| TLS stays off by default, because the CCU comes with a self-signed certificate | warning at the start                 |
+| The addresses in the recorded test session are random and stay as they are     | `docs/contributor/testing/session_playback.md` |
 
 ## Slices
 
@@ -88,8 +92,8 @@ secrets, J concurrency, K supply chain.
 
 | #   | Slice                              | Files                                                                                                                                  | Topics     | Last audit |
 | --- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ---------- | ---------- |
-| 1   | Callback server and what it drives | `central/rpc_server.py`, `central/coordinators/` (event, device, cache, client), `schemas/`, `store/dynamic/`, `central/events/bus.py` | A, D, E, J | -          |
-| 2   | Calls to the CCU                   | `client/json_rpc.py`, `rpc_proxy.py`, `_rpc_errors.py`, `client/backends/`, `rega_scripts/`, `backend_detection.py`, `compat.py`       | A, E, F, H | -          |
-| 3   | Files, exports, logs, secrets      | `store/`, `support/`, `central/config*.py`, `decorators.py`, `context.py`, `i18n.py`, incidents, session recorder                      | F, G, I    | -          |
-| 4   | Commands and life cycle            | `client/` (interface client, retry, throttle, coalescer, breaker), connection recovery, `model/` data points, locks, sirens, hub       | B, J       | -          |
-| 5   | Delivery                           | `.github/`, `script/`, `pyproject.toml`, `aiohomematic_test_support/`                                                                  | F, I, K    | -          |
+| 1   | Callback server and what it drives | `central/rpc_server.py`, `central/coordinators/` (event, device, cache, client), `schemas/`, `store/dynamic/`, `central/events/bus.py` | A, D, E, J | 2026-12-31, ce9d51e2 |
+| 2   | Calls to the CCU                   | `client/json_rpc.py`, `rpc_proxy.py`, `_rpc_errors.py`, `client/backends/`, `rega_scripts/`, `backend_detection.py`, `compat.py`       | A, E, F, H | 2026-12-31, ce9d51e2 |
+| 3   | Files, exports, logs, secrets      | `store/`, `support/`, `central/config*.py`, `decorators.py`, `context.py`, `i18n.py`, incidents, session recorder                      | F, G, I    | 2026-12-31, ce9d51e2 |
+| 4   | Commands and life cycle            | `client/` (interface client, retry, throttle, coalescer, breaker), connection recovery, `model/` data points, locks, sirens, hub       | B, J       | 2026-12-31, ce9d51e2 |
+| 5   | Delivery                           | `.github/`, `script/`, `pyproject.toml`, `aiohomematic_test_support/`                                                                  | F, I, K    | 2026-12-31, ce9d51e2 |

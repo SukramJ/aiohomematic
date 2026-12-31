@@ -23,6 +23,7 @@ import pytest
 
 from aiohomematic.client import InterfaceClient, InterfaceConfig
 from aiohomematic.const import DEFAULT_TIMEOUT_CONFIG, Interface, ParamsetKey
+from aiohomematic.exceptions import BaseHomematicException
 
 
 class _FakeEventBus:
@@ -366,7 +367,7 @@ class TestInterfaceClientSetValue:
 
     @pytest.mark.asyncio
     async def test_set_value_parameter_not_found(self) -> None:
-        """Test set_value returns empty set when parameter not in paramset description."""
+        """Test set_value raises when parameter not in paramset description."""
         central = _FakeCentral()
         backend = _FakeBackend()
         client = _create_interface_client(central, backend)
@@ -374,16 +375,15 @@ class TestInterfaceClientSetValue:
         # Empty paramset descriptions
         central.paramset_descriptions._raw_paramset_descriptions = {}
 
-        # The @inspector(re_raise=False) decorator catches exceptions and returns empty set
-        result = await client.set_value(
-            channel_address="dev1:1",
-            paramset_key=ParamsetKey.VALUES,
-            parameter="UNKNOWN_PARAM",
-            value=1.0,
-            wait_for_callback=None,
-            check_against_pd=True,
-        )
-        assert result == set()
+        with pytest.raises(BaseHomematicException):
+            await client.set_value(
+                channel_address="dev1:1",
+                paramset_key=ParamsetKey.VALUES,
+                parameter="UNKNOWN_PARAM",
+                value=1.0,
+                wait_for_callback=None,
+                check_against_pd=True,
+            )
         assert len(backend.calls) == 0
 
     @pytest.mark.asyncio
@@ -408,7 +408,7 @@ class TestInterfaceClientSetValue:
 
     @pytest.mark.asyncio
     async def test_set_value_validation_error_above_max(self) -> None:
-        """Test set_value returns empty set when value is above MAX (inspector catches exception)."""
+        """Test set_value raises when value is above MAX."""
         central = _FakeCentral()
         backend = _FakeBackend()
         client = _create_interface_client(central, backend)
@@ -429,21 +429,20 @@ class TestInterfaceClientSetValue:
             }
         }
 
-        # The @inspector(re_raise=False) decorator catches exceptions and returns empty set
-        result = await client.set_value(
-            channel_address="dev1:1",
-            paramset_key=ParamsetKey.VALUES,
-            parameter="LEVEL",
-            value=1.5,
-            wait_for_callback=None,
-            check_against_pd=True,
-        )
-        assert result == set()
+        with pytest.raises(BaseHomematicException):
+            await client.set_value(
+                channel_address="dev1:1",
+                paramset_key=ParamsetKey.VALUES,
+                parameter="LEVEL",
+                value=1.5,
+                wait_for_callback=None,
+                check_against_pd=True,
+            )
         assert len(backend.calls) == 0
 
     @pytest.mark.asyncio
     async def test_set_value_validation_error_below_min(self) -> None:
-        """Test set_value returns empty set when value is below MIN (inspector catches exception)."""
+        """Test set_value raises when value is below MIN."""
         central = _FakeCentral()
         backend = _FakeBackend()
         client = _create_interface_client(central, backend)
@@ -464,16 +463,15 @@ class TestInterfaceClientSetValue:
             }
         }
 
-        # The @inspector(re_raise=False) decorator catches exceptions and returns empty set
-        result = await client.set_value(
-            channel_address="dev1:1",
-            paramset_key=ParamsetKey.VALUES,
-            parameter="LEVEL",
-            value=-0.5,
-            wait_for_callback=None,
-            check_against_pd=True,
-        )
-        assert result == set()
+        with pytest.raises(BaseHomematicException):
+            await client.set_value(
+                channel_address="dev1:1",
+                paramset_key=ParamsetKey.VALUES,
+                parameter="LEVEL",
+                value=-0.5,
+                wait_for_callback=None,
+                check_against_pd=True,
+            )
         # Backend should not have been called
         assert len(backend.calls) == 0
 
@@ -539,20 +537,19 @@ class TestInterfaceClientPutParamset:
 
     @pytest.mark.asyncio
     async def test_put_paramset_invalid_paramset_key(self) -> None:
-        """Test put_paramset returns empty set for invalid paramset key (inspector catches exception)."""
+        """Test put_paramset raises for invalid paramset key."""
         central = _FakeCentral()
         backend = _FakeBackend()
         client = _create_interface_client(central, backend)
 
-        # The @inspector(re_raise=False) decorator catches exceptions and returns empty set
-        result = await client.put_paramset(
-            channel_address="dev1:1",
-            paramset_key_or_link_address="INVALID",  # Not a valid paramset key or channel address
-            values={"LEVEL": 0.5},
-            wait_for_callback=None,
-            check_against_pd=True,
-        )
-        assert result == set()
+        with pytest.raises(BaseHomematicException):
+            await client.put_paramset(
+                channel_address="dev1:1",
+                paramset_key_or_link_address="INVALID",  # Not a valid paramset key or channel address
+                values={"LEVEL": 0.5},
+                wait_for_callback=None,
+                check_against_pd=True,
+            )
         assert len(backend.calls) == 0
 
     @pytest.mark.asyncio
@@ -587,7 +584,7 @@ class TestInterfaceClientPutParamset:
 
     @pytest.mark.asyncio
     async def test_put_paramset_validation_error(self) -> None:
-        """Test put_paramset returns empty set when any value is invalid (inspector catches exception)."""
+        """Test put_paramset raises when any value is invalid."""
         central = _FakeCentral()
         backend = _FakeBackend()
         client = _create_interface_client(central, backend)
@@ -608,15 +605,14 @@ class TestInterfaceClientPutParamset:
             }
         }
 
-        # The @inspector(re_raise=False) decorator catches exceptions and returns empty set
-        result = await client.put_paramset(
-            channel_address="dev1:1",
-            paramset_key_or_link_address=ParamsetKey.VALUES,
-            values={"LEVEL": 2.0},  # Above MAX
-            wait_for_callback=None,
-            check_against_pd=True,
-        )
-        assert result == set()
+        with pytest.raises(BaseHomematicException):
+            await client.put_paramset(
+                channel_address="dev1:1",
+                paramset_key_or_link_address=ParamsetKey.VALUES,
+                values={"LEVEL": 2.0},  # Above MAX
+                wait_for_callback=None,
+                check_against_pd=True,
+            )
         assert len(backend.calls) == 0
 
     @pytest.mark.asyncio
@@ -984,16 +980,15 @@ class TestInterfaceClientValueConversion:
             }
         }
 
-        # The @inspector(re_raise=False) decorator catches exceptions and returns empty set
-        result = await client.set_value(
-            channel_address="dev1:1",
-            paramset_key=ParamsetKey.VALUES,
-            parameter="READ_ONLY",
-            value=1.0,
-            wait_for_callback=None,
-            check_against_pd=True,
-        )
-        assert result == set()
+        with pytest.raises(BaseHomematicException):
+            await client.set_value(
+                channel_address="dev1:1",
+                paramset_key=ParamsetKey.VALUES,
+                parameter="READ_ONLY",
+                value=1.0,
+                wait_for_callback=None,
+                check_against_pd=True,
+            )
         assert len(backend.calls) == 0
 
 

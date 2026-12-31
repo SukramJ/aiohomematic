@@ -6,6 +6,7 @@ Generic number data points for numeric input values.
 Public API of this module is defined by __all__.
 """
 
+import math
 from typing import cast
 
 from aiohomematic import i18n
@@ -29,8 +30,12 @@ class BaseDpNumber[NumberParameterT: int | float | None](GenericDataPoint[Number
         self, *, value: int | float | str, type_converter: type, do_validate: bool = True
     ) -> NumberParameterT:
         """Prepare value before sending."""
-        if not do_validate or (
-            value is not None and isinstance(value, int | float) and self._min <= type_converter(value) <= self._max
+        is_finite = not isinstance(value, float) or math.isfinite(value)
+        if is_finite and (
+            not do_validate
+            or (
+                value is not None and isinstance(value, int | float) and self._min <= type_converter(value) <= self._max
+            )
         ):
             return cast(NumberParameterT, type_converter(value))
         if self._special and isinstance(value, str) and value in self._special:
@@ -38,7 +43,7 @@ class BaseDpNumber[NumberParameterT: int | float | None](GenericDataPoint[Number
         raise ValidationException(
             i18n.tr(
                 key="exception.model.number.invalid_value",
-                value=value,
+                full_name=self.full_name,
                 min=self._min,
                 max=self._max,
                 special=self._special,

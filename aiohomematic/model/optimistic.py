@@ -153,3 +153,7 @@ class OptimisticValueTracker[ParameterT]:
         self.cancel_timer()
         loop = asyncio.get_event_loop()
         self._timeout_handle = loop.call_later(timeout, callback)
+
+    def withdraw_send(self) -> None:
+        """Forget one send that will not be confirmed, because a newer one has replaced it."""
+        self._pending_sends = max(1, self._pending_sends - 1) if self.is_active else 0

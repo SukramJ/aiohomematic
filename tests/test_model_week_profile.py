@@ -2260,7 +2260,7 @@ class TestSimpleScheduleConversionMethods:
         }
 
         # Set and verify
-        await wp_dp.set_schedule_profile(profile=ScheduleProfile.P4, profile_data=simple_profile_data)
+        await wp_dp.set_schedule_profile(profile=ScheduleProfile.P2, profile_data=simple_profile_data)
 
     @pytest.mark.parametrize(
         (
@@ -2430,7 +2430,7 @@ class TestComplexScheduleScenarios:
             }
 
         # Set the full week schedule
-        await wp_dp.set_schedule_profile(profile=ScheduleProfile.P5, profile_data=full_week_schedule)
+        await wp_dp.set_schedule_profile(profile=ScheduleProfile.P3, profile_data=full_week_schedule)
 
         # Note: With pessimistic cache and mock client, reading back won't return the exact
         # data we just set (mock doesn't update its state). We verify the operation succeeded.

@@ -55,13 +55,6 @@ class GenericDataPoint[ParameterT: ParamType, InputParameterT: ParamType](
         )
         self._ignores_outdated_reports: bool = False
 
-    @staticmethod
-    def _values_mismatch(*, optimistic: Any, actual: Any) -> bool:
-        """Check if optimistic and actual values differ, rounding floats to 2 decimals."""
-        if isinstance(optimistic, float) and isinstance(actual, float):
-            return round(optimistic, 2) != round(actual, 2)
-        return optimistic != actual  # type: ignore[no-any-return]
-
     @hm_property(cached=True)
     def usage(self) -> DataPointUsage:
         """Return the data_point usage."""
@@ -74,8 +67,12 @@ class GenericDataPoint[ParameterT: ParamType, InputParameterT: ParamType](
     async def event(self, *, value: Any, received_at: datetime) -> None:
         """Handle event for which this data_point has subscribed."""
         # PHASE 3: CCU CONFIRMATION - Handle optimistic value confirmation
-        if self._optimistic.is_active and self._optimistic.confirm_one():
-            if self._is_outdated_report(value=value):
+        if self._optimistic.is_active:
+            if not self._optimistic.confirm_one():
+                # A newer command is still unconfirmed. The reported value is the state of the
+                # device until then, so a failure of that command has to restore it.
+                self._optimistic.keep(reported_value=value)
+            elif self._is_outdated_report(value=value):
                 # Not a confirmation: the target stays until it is confirmed, another
                 # value is reported or the rollback timer fires.
                 self._optimistic.keep(reported_value=value)
@@ -122,9 +119,13 @@ class GenericDataPoint[ParameterT: ParamType, InputParameterT: ParamType](
         """
         Check if the state/value changes.
 
-        If the state is uncertain, the state should also marked as changed.
+        If the state is uncertain, the state should also marked as changed. The same applies
+        while another value was commanded and is not reported yet: the reported value is then
+        not the one the device ends up with.
         """
         if value != self._value:
+            return True
+        if value is not None and self.has_diverging_command(value=value):
             return True
         if self.state_uncertain:
             return True
@@ -184,9 +185,14 @@ class GenericDataPoint[ParameterT: ParamType, InputParameterT: ParamType](
         # already pending. The CCU confirms identical values only once, so a
         # second apply() would increment pending_sends to 2 while only one
         # confirmation arrives, causing a spurious rollback after 30s (#3049).
-        if self._optimistic.is_active and self._optimistic.value == converted_value:
+        if (
+            self._optimistic.is_active
+            and self._optimistic.value == converted_value
+            and not self.has_diverging_command(value=converted_value)
+        ):
             return set()
 
+        command_id = self.begin_command(value=converted_value)
         self.apply_optimistic_value(value=converted_value)
 
         # Detect command priority for throttling (CRITICAL/HIGH/LOW)
@@ -203,7 +209,7 @@ class GenericDataPoint[ParameterT: ParamType, InputParameterT: ParamType](
 
         try:
             if purge_addresses:
-                return await self._client.set_value(
+                sent_values = await self._client.set_value(
                     channel_address=self._channel.address,
                     paramset_key=self._paramset_key,
                     parameter=self._parameter,
@@ -212,18 +218,22 @@ class GenericDataPoint[ParameterT: ParamType, InputParameterT: ParamType](
                     purge_addresses=purge_addresses,
                     retry=effective_retry,
                 )
-            return await self._client.set_value(
-                channel_address=self._channel.address,
-                paramset_key=self._paramset_key,
-                parameter=self._parameter,
-                value=converted_value,
-                priority=priority,
-                retry=effective_retry,
-            )
+            else:
+                sent_values = await self._client.set_value(
+                    channel_address=self._channel.address,
+                    paramset_key=self._paramset_key,
+                    parameter=self._parameter,
+                    value=converted_value,
+                    priority=priority,
+                    retry=effective_retry,
+                )
         except Exception as err:
             # Immediate rollback on send error (after ALL retries exhausted)
-            self.rollback_optimistic_value(reason="send_error", error=str(err))
+            self.fail_command(command_id=command_id, error=str(err))
             raise
+        if hme.is_superseded_result(sent_values=sent_values, parameters=(self._parameter,)):
+            self.withdraw_command(command_id=command_id)
+        return sent_values
 
     def _finish_optimistic_value(self, *, value: Any) -> None:
         """Clear the optimistic value after its final confirmation or correction."""

@@ -53,10 +53,23 @@ class CustomDpIpAccessPermission(CustomDataPoint):
 
     @override
     def is_state_change(self, **kwargs: Unpack[StateChangeArgs]) -> bool:
-        """Check if the state changes due to kwargs."""
+        """
+        Check if the state changes due to kwargs.
+
+        STATE only follows after the device has carried out a command, so an opposite command that
+        was sent before counts as well. Otherwise a permission just granted could not be revoked.
+        """
         if kwargs.get(StateChangeArg.ON) is not None and self.value is not True:
             return True
         if kwargs.get(StateChangeArg.OFF) is not None and self.value is not False:
+            return True
+        if kwargs.get(StateChangeArg.ON) is not None and self._dp_authorization.has_diverging_command(
+            value=_AccessAuthorization.ENABLE
+        ):
+            return True
+        if kwargs.get(StateChangeArg.OFF) is not None and self._dp_authorization.has_diverging_command(
+            value=_AccessAuthorization.DISABLE
+        ):
             return True
         return super().is_state_change(**kwargs)
 

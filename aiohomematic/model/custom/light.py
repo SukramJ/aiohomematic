@@ -421,8 +421,17 @@ class CustomDpDimmer(StateChangeTimerMixin, BrightnessMixin, CustomDataPoint, Li
             and len(kwargs) == 1
         ):
             return True
-        if (brightness := kwargs.get(_StateChangeArg.BRIGHTNESS)) is not None and (
-            brightness != self._commanded_brightness or brightness != self._channel_brightness
+        if (brightness := kwargs.get("brightness")) is not None and (
+            self._dp_level.has_diverging_command(value=self.brightness_to_level(brightness))
+            or brightness != self._commanded_brightness
+            or brightness != self._channel_brightness
+        ):
+            return True
+        # The reported level is not the final one while an opposite command is unconfirmed.
+        if kwargs.get(_StateChangeArg.OFF) is not None and self._dp_level.has_diverging_command(value=_DIMMER_OFF):
+            return True
+        if kwargs.get(_StateChangeArg.ON) is not None and any(
+            level is not None and level <= _DIMMER_OFF for level in self._dp_level.pending_command_values
         ):
             return True
         if (hs_color := kwargs.get(_StateChangeArg.HS_COLOR)) is not None and hs_color != self.hs_color:

@@ -348,7 +348,7 @@ class IncidentStore(BasePersistentCache, IncidentRecorderProtocol):
                     self._incidents_by_type[incident_type] = []
                 self._incidents_by_type[incident_type].append(incident)
                 loaded_count += 1
-            except (KeyError, ValueError) as err:
+            except (AttributeError, KeyError, TypeError, ValueError) as err:
                 _LOGGER.warning(  # i18n-log: ignore
                     "INCIDENT STORE: Failed to restore incident: %s",
                     err,

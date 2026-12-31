@@ -475,6 +475,8 @@ class TestCustomDpRfThermostat:
         await central.event_coordinator.data_point_event(
             interface_id=const.INTERFACE_ID, channel_address="VCU0000050:4", parameter="CONTROL_MODE", value=3
         )
+        # The report can still belong to an earlier command, so another profile than the one commanded last is sent.
+        await climate.set_profile(profile=ClimateProfile.BOOST)
         call_count = len(mock_client.method_calls)
         await climate.set_profile(profile=ClimateProfile.BOOST)
         assert call_count == len(mock_client.method_calls)
@@ -779,6 +781,8 @@ class TestCustomDpRfThermostat:
         await central.event_coordinator.data_point_event(
             interface_id=const.INTERFACE_ID, channel_address="VCU0000341:2", parameter="CONTROL_MODE", value=3
         )
+        # The report can still belong to an earlier command, so another profile than the one commanded last is sent.
+        await climate.set_profile(profile=ClimateProfile.BOOST)
         call_count = len(mock_client.method_calls)
         await climate.set_profile(profile=ClimateProfile.BOOST)
         assert call_count == len(mock_client.method_calls)
@@ -1087,7 +1091,7 @@ class TestCustomDpIpThermostat:
         climate._channel.publish_link_peer_changed_event()
         await central.looper.block_till_done()
 
-        assert climate.activity == ClimateActivity.IDLE
+        assert climate.activity is None
 
         # Set peer STATE to ON → activity should be HEAT
         await central.event_coordinator.data_point_event(
@@ -1221,7 +1225,7 @@ class TestCustomDpIpThermostat:
         assert climate.max_temp == 30.0
         assert climate.capabilities.profiles is True
         assert climate.target_temperature_step == 0.5
-        assert climate.activity == ClimateActivity.IDLE
+        assert climate.activity is None
         await central.event_coordinator.data_point_event(
             interface_id=const.INTERFACE_ID, channel_address="VCU1769958:9", parameter="STATE", value=1
         )
@@ -1462,6 +1466,8 @@ class TestCustomDpIpThermostat:
         await central.event_coordinator.data_point_event(
             interface_id=const.INTERFACE_ID, channel_address="VCU1769958:1", parameter="BOOST_MODE", value=1
         )
+        # The report can still belong to an earlier command, so another profile than the one commanded last is sent.
+        await climate.set_profile(profile=ClimateProfile.BOOST)
         call_count = len(mock_client.method_calls)
         await climate.set_profile(profile=ClimateProfile.BOOST)
         assert call_count == len(mock_client.method_calls)
@@ -1516,7 +1522,7 @@ class TestCustomDpIpThermostat:
         assert climate.max_temp == 30.0
         assert climate.capabilities.profiles is True
         assert climate.target_temperature_step == 0.5
-        assert climate.activity == ClimateActivity.IDLE
+        assert climate.activity is None
         await central.event_coordinator.data_point_event(
             interface_id=const.INTERFACE_ID, channel_address="VCU4105035:3", parameter="STATE", value=1
         )
@@ -1762,6 +1768,8 @@ class TestCustomDpIpThermostat:
         await central.event_coordinator.data_point_event(
             interface_id=const.INTERFACE_ID, channel_address="VCU4105035:8", parameter="BOOST_MODE", value=1
         )
+        # The report can still belong to an earlier command, so another profile than the one commanded last is sent.
+        await climate.set_profile(profile=ClimateProfile.BOOST)
         call_count = len(mock_client.method_calls)
         await climate.set_profile(profile=ClimateProfile.BOOST)
         assert call_count == len(mock_client.method_calls)

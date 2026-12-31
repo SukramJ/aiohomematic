@@ -195,25 +195,19 @@ class EventCoordinator(
             interface_id,
             channel_address,
             parameter,
-            str(value),
+            # A text can be a code or the id of a registration
+            value if isinstance(value, bool | int | float) else "***",
         )
 
         if not self._client_provider.has_client(interface_id=interface_id):
             return
 
-        self.set_last_event_seen_for_interface(interface_id=interface_id)
-
         # Handle PONG response
         if parameter == Parameter.PONG:
-            if "#" in value:
-                v_interface_id, token = value.split("#")
-                if (
-                    v_interface_id == interface_id
-                    and (client := self._client_provider.get_client(interface_id=interface_id))
-                    and client.capabilities.ping_pong
-                ):
-                    client.ping_pong_tracker.handle_received_pong(pong_token=token)
+            self._handle_pong(interface_id=interface_id, value=value)
             return
+
+        self.set_last_event_seen_for_interface(interface_id=interface_id)
 
         received_at = datetime.now()
 
@@ -540,3 +534,22 @@ class EventCoordinator(
             target=partial(_publish_event),
             name="event-bus-hub-refreshed",
         )
+
+    def _handle_pong(self, *, interface_id: str, value: Any) -> None:
+        """
+        Handle the answer to a ping.
+
+        The backend sends the PONG of every client to all of them. Only one that answers a
+        ping of this client shows that its callback works.
+        """
+        if not isinstance(value, str):
+            return
+        caller_id, separator, token = value.partition("#")
+        if (
+            separator
+            and caller_id == interface_id
+            and (client := self._client_provider.get_client(interface_id=interface_id))
+            and client.capabilities.ping_pong
+            and client.ping_pong_tracker.handle_received_pong(pong_token=token)
+        ):
+            self.set_last_event_seen_for_interface(interface_id=interface_id)

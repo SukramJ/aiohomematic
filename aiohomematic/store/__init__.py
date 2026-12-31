@@ -19,6 +19,7 @@ Package structure
 - patches/: ParamsetPatch, ParamsetPatchMatcher for correcting CCU data
 - types.py: Shared type definitions (CachedCommand, PongTracker, type aliases)
 - serialization.py: Freeze/unfreeze utilities for session recording
+- session_anonymizer.py: Replace addresses, names and hosts in a session recording
 
 """
 

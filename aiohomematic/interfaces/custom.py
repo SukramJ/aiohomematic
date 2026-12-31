@@ -425,8 +425,8 @@ class LockDataPointProtocol(CustomDataPointProtocol, Protocol):
 
     @property
     @abstractmethod
-    def is_locked(self) -> bool:
-        """Return if the lock is locked."""
+    def is_locked(self) -> bool | None:
+        """Return if the lock is locked, or None if the state is not known."""
 
     @property
     @abstractmethod

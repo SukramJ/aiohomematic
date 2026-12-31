@@ -37,13 +37,13 @@ Public API of this module is defined by __all__.
 
 import asyncio
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 import contextlib
 import json
 import logging
 import os
 import sys
-from typing import Any, cast
+from typing import Any, Self, cast
 from unittest.mock import MagicMock, Mock
 import zipfile
 
@@ -110,12 +110,20 @@ def get_client_session(
                 _JsonKey.ID: 0,
             }
             self.status = 200
+            self.content_type = "application/json"
+
+        @property
+        def content(self) -> Self:  # mimic aiohttp API
+            return self
+
+        async def iter_chunked(self, n: int) -> AsyncIterator[bytes]:  # mimic aiohttp API
+            yield await self.read()
 
         async def json(self, *, encoding: str | None = None) -> dict[str, Any]:  # mimic aiohttp API
             return self._json
 
         async def read(self) -> bytes:
-            return compat.dumps(obj=self._json)
+            return compat.dumps(obj=self._json, option=compat.OPT_NON_STR_KEYS)
 
     class _MockClientSession:
         def __init__(self) -> None:
@@ -133,6 +141,7 @@ def get_client_session(
             headers: Any = None,
             timeout: Any = None,  # noqa: ASYNC109 - signature mirrors aiohttp.ClientSession.post for mock compatibility
             ssl: Any = None,
+            allow_redirects: bool = True,
         ) -> _MockResponse:
             # Payload is produced by AioJsonRpcAioHttpClient via compat.dumps
             if isinstance(data, (bytes, bytearray)):

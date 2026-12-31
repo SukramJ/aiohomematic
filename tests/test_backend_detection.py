@@ -18,6 +18,7 @@ from aiohomematic.backend_detection import (
     detect_backend,
 )
 from aiohomematic.const import Backend, Interface, SystemInformation, TimeoutConfig
+from aiohomematic.exceptions import AuthFailure
 
 
 class TestDetermineBackend:
@@ -181,6 +182,7 @@ class TestQueryCcuInterfaces:
                 host="192.168.1.100",
                 username="admin",
                 password="secret",
+                tls=False,
                 verify_tls=False,
                 client_session=None,
             )
@@ -223,6 +225,7 @@ class TestQueryCcuInterfaces:
                 host="192.168.1.100",
                 username="admin",
                 password="secret",
+                tls=False,
                 verify_tls=False,
                 client_session=None,
             )
@@ -256,6 +259,7 @@ class TestQueryCcuInterfaces:
                 host="192.168.1.100",
                 username="admin",
                 password="secret",
+                tls=False,
                 verify_tls=False,
                 client_session=None,
             )
@@ -284,6 +288,7 @@ class TestQueryCcuInterfaces:
                 host="192.168.1.100",
                 username="admin",
                 password="secret",
+                tls=False,
                 verify_tls=False,
                 client_session=None,
             )
@@ -293,15 +298,17 @@ class TestQueryCcuInterfaces:
 
     @pytest.mark.asyncio
     async def test_query_ccu_interfaces_tries_both_ports(self) -> None:
-        """Test that both HTTP and HTTPS ports are tried."""
+        """Test that HTTPS is tried before HTTP."""
         call_count = 0
+        urls: list[str] = []
 
         def mock_client_factory(**kwargs: Any) -> MagicMock:
             nonlocal call_count
             call_count += 1
+            urls.append(kwargs["device_url"])
             if call_count == 1:
-                raise ConnectionRefusedError("HTTP failed")
-            # Second call (HTTPS) succeeds
+                raise ConnectionRefusedError("HTTPS failed")
+            # Second call (HTTP) succeeds
             mock_client = MagicMock()
             mock_client.get_system_information = AsyncMock(
                 return_value=SystemInformation(
@@ -321,12 +328,36 @@ class TestQueryCcuInterfaces:
                 host="192.168.1.100",
                 username="admin",
                 password="secret",
+                tls=False,
                 verify_tls=False,
                 client_session=None,
             )
 
         assert call_count == 2
+        assert urls == ["https://192.168.1.100:443", "http://192.168.1.100:80"]
         assert result == ((Interface.HMIP_RF,), True, None)
+
+    @pytest.mark.asyncio
+    async def test_query_ccu_interfaces_with_tls_only(self) -> None:
+        """Test that HTTP is not tried for a backend that was found with TLS."""
+        urls: list[str] = []
+
+        def refuse(**kwargs: Any) -> MagicMock:
+            urls.append(kwargs["device_url"])
+            raise ConnectionRefusedError("refused")
+
+        with patch("aiohomematic.backend_detection.AioJsonRpcAioHttpClient", side_effect=refuse):
+            result = await _query_ccu_interfaces(
+                host="192.168.1.100",
+                username="admin",
+                password="secret",
+                tls=True,
+                verify_tls=False,
+                client_session=None,
+            )
+
+        assert result == ((), None, None)
+        assert urls == ["https://192.168.1.100:443"]
 
     @pytest.mark.asyncio
     async def test_query_ccu_interfaces_with_unknown_interface(self) -> None:
@@ -349,6 +380,7 @@ class TestQueryCcuInterfaces:
                 host="192.168.1.100",
                 username="admin",
                 password="secret",
+                tls=False,
                 verify_tls=False,
                 client_session=None,
             )
@@ -405,38 +437,93 @@ class TestDetectBackend:
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_detect_backend_tls_fallback(self) -> None:
-        """Test detection falls back to TLS ports."""
-        config = DetectionConfig(
-            host="192.168.1.100",
-        )
-
-        # First 3 calls (non-TLS) fail, 4th call (TLS HmIP-RF) succeeds
-        call_count = 0
+    async def test_detect_backend_plain_fallback(self) -> None:
+        """Test detection falls back to the ports without TLS, credentials follow on request only."""
+        probes: list[tuple[int, str]] = []
 
         async def mock_probe(**kwargs: Any) -> str | None:
-            nonlocal call_count
-            call_count += 1
-            if call_count <= 3:
+            probes.append((kwargs["port"], kwargs["password"]))
+            if kwargs["tls"]:
                 return None
+            if not kwargs["username"]:
+                raise AuthFailure("Unauthorized")
             return "3.61.345"
 
         with (
-            patch(
-                "aiohomematic.backend_detection._probe_xml_rpc_port",
-                side_effect=mock_probe,
-            ),
+            patch("aiohomematic.backend_detection._probe_xml_rpc_port", side_effect=mock_probe),
             patch(
                 "aiohomematic.backend_detection._query_ccu_interfaces",
                 new_callable=AsyncMock,
                 return_value=((Interface.HMIP_RF,), None, None),
             ),
         ):
-            result = await detect_backend(config=config)
+            result = await detect_backend(
+                config=DetectionConfig(host="192.168.1.100", username="admin", password="secret")
+            )
+
+        assert result is not None
+        assert result.tls is False
+        assert result.detected_port == 2010
+        assert sorted(probes[:3]) == [(42000, "secret"), (42001, "secret"), (42010, "secret")]
+        assert probes[3:] == [(2010, ""), (2010, "secret")]
+
+    @pytest.mark.asyncio
+    async def test_detect_backend_plain_without_authentication(self) -> None:
+        """Test that a port without TLS gets no credentials if it answers without them."""
+        plain: list[dict[str, Any]] = []
+
+        async def mock_probe(**kwargs: Any) -> str | None:
+            if kwargs["tls"]:
+                return None
+            plain.append(kwargs)
+            return "Homegear 0.8.0"
+
+        with patch("aiohomematic.backend_detection._probe_xml_rpc_port", side_effect=mock_probe):
+            result = await detect_backend(
+                config=DetectionConfig(host="192.168.1.100", username="admin", password="secret")
+            )
+
+        assert result is not None
+        assert [(kwargs["username"], kwargs["password"]) for kwargs in plain] == [("", "")]
+
+    @pytest.mark.asyncio
+    async def test_detect_backend_tls_first(self) -> None:
+        """Test that no port without TLS is contacted if one with TLS answers."""
+        ports: list[int] = []
+
+        async def mock_probe(**kwargs: Any) -> str | None | object:
+            ports.append(kwargs["port"])
+            # A timeout of one TLS port does not end the detection
+            return _ABORT_DETECTION if kwargs["port"] == 42010 else "3.61.345"
+
+        query = AsyncMock(return_value=((Interface.HMIP_RF,), None, None))
+        with (
+            patch("aiohomematic.backend_detection._probe_xml_rpc_port", side_effect=mock_probe),
+            patch("aiohomematic.backend_detection._query_ccu_interfaces", query),
+        ):
+            result = await detect_backend(config=DetectionConfig(host="192.168.1.100"))
 
         assert result is not None
         assert result.tls is True
-        assert result.detected_port == 42010  # TLS port for HmIP-RF
+        assert result.detected_port == 42001
+        assert sorted(ports) == [42000, 42001, 42010]
+        assert query.call_args.kwargs["tls"] is True
+
+    @pytest.mark.asyncio
+    async def test_detect_backend_wrong_credentials(self) -> None:
+        """Test that refused credentials end the detection on ports with and without TLS."""
+        for refused_tls in (True, False):
+
+            async def mock_probe(refused_tls: bool = refused_tls, **kwargs: Any) -> str | None:
+                if kwargs["tls"] == refused_tls:
+                    raise AuthFailure("Unauthorized")
+                return None
+
+            with (
+                patch("aiohomematic.backend_detection._probe_xml_rpc_port", side_effect=mock_probe),
+                pytest.raises(AuthFailure),
+            ):
+                await detect_backend(config=DetectionConfig(host="192.168.1.100", username="admin", password="x"))
 
     @pytest.mark.asyncio
     async def test_detect_ccu_backend(self) -> None:
@@ -551,6 +638,10 @@ class TestDetectBackend:
         assert result.version == "Homegear 0.8.0"
         assert result.auth_enabled is None
 
+    def test_password_is_not_in_the_representation(self) -> None:
+        """Test that the representation of the configuration has no password."""
+        assert "s3cret" not in repr(DetectionConfig(host="192.168.1.100", username="admin", password="s3cret"))
+
 
 class TestBackendDetectionResult:
     """Tests for BackendDetectionResult dataclass."""
@@ -649,9 +740,8 @@ class TestDetectBackendTimeout:
         # Should return None (no backend found)
         assert result is None
 
-        # Should have attempted only 1 probe, then aborted
-        # (not all 6 ports, because host is unreachable)
-        assert probe_count == 1, f"Expected 1 probe attempt before abort, got {probe_count}"
+        # The TLS ports are probed at once, then one port without TLS ends the detection
+        assert probe_count == 4, f"Expected 4 probe attempts before abort, got {probe_count}"
 
     @pytest.mark.asyncio
     async def test_detect_backend_completes_before_timeout(self) -> None:
@@ -773,9 +863,9 @@ class TestDetectBackendTimeout:
         # Should return None due to timeout
         assert result is None
 
-        # Should have attempted only 1 probe before timeout (not all 6 ports)
-        # The first probe takes 0.5s, but total_timeout is 0.3s
-        assert probe_count == 1, f"Expected 1 probe attempt, got {probe_count}"
+        # Should have attempted only the TLS probes before timeout (not all 6 ports)
+        # They take 0.5s, but total_timeout is 0.3s
+        assert probe_count == 3, f"Expected 3 probe attempts, got {probe_count}"
 
     @pytest.mark.asyncio
     async def test_detect_backend_tries_all_ports_on_connection_refused(self) -> None:
@@ -799,7 +889,7 @@ class TestDetectBackendTimeout:
         # Should return None (no backend found)
         assert result is None
 
-        # Should have attempted all 6 ports (3 non-TLS + 3 TLS)
+        # Should have attempted all 6 ports (3 TLS + 3 non-TLS)
         assert probe_count == 6, f"Expected 6 probe attempts (all ports), got {probe_count}"
 
     @pytest.mark.asyncio

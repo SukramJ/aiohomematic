@@ -136,6 +136,16 @@ class CustomDpCover(PositionMixin, CustomDataPoint, CoverDataPointProtocol):
         return self._channel_level
 
     @property
+    def _is_level_known(self) -> bool:
+        """Return if a level of the own channel or of the group channel is known."""
+        return self._dp_level.value is not None or self._dp_group_level.value is not None
+
+    @property
+    def _pending_levels(self) -> tuple[float, ...]:
+        """Return the commanded levels that are not reported yet."""
+        return tuple(float(level) for level in self._dp_level.pending_command_values if level is not None)
+
+    @property
     def current_channel_position(self) -> int:
         """Return current channel position of cover."""
         return self.level_to_position(self._dp_level.value) or self._closed_position
@@ -146,8 +156,10 @@ class CustomDpCover(PositionMixin, CustomDataPoint, CoverDataPointProtocol):
         return self.level_to_position(self._group_level) or self._closed_position
 
     @property
-    def is_closed(self) -> bool:
-        """Return if the cover is closed."""
+    def is_closed(self) -> bool | None:
+        """Return if the cover is closed, or None if the level is not known."""
+        if self._group_level == self._closed_level and not self._is_level_known:
+            return None
         return self._group_level == self._closed_level
 
     @property
@@ -187,6 +199,13 @@ class CustomDpCover(PositionMixin, CustomDataPoint, CoverDataPointProtocol):
             # to the position the cover came from. DIRECTION is the only signal left at
             # that point, because the echo has already cleared the optimistic value.
             return True
+        if self._dp_level.value is None:
+            return True
+        # The reported level is not the final one while a command to another level is unconfirmed.
+        if kwargs.get(_StateChangeArg.OPEN) is not None and self._has_other_pending_level(level=self._open_level):
+            return True
+        if kwargs.get(_StateChangeArg.CLOSE) is not None and self._has_other_pending_level(level=self._closed_level):
+            return True
         # A command is dropped only when both the channel it writes and the group channel already
         # show the target. With virtual channels the group channel reports the combined result,
         # which can equal the target while the own channel holds another level; dropping the
@@ -198,7 +217,9 @@ class CustomDpCover(PositionMixin, CustomDataPoint, CoverDataPointProtocol):
         if kwargs.get(_StateChangeArg.CLOSE) is not None and not self._levels_at(level=self._closed_level):
             return True
         if (position := kwargs.get(_StateChangeArg.POSITION)) is not None and (
-            position != self._channel_position or position != self.current_position
+            position != self._channel_position
+            or position != self.current_position
+            or any(position != self._get_position(level=level) for level in self._pending_levels)
         ):
             return True
         return super().is_state_change(**kwargs)
@@ -237,6 +258,14 @@ class CustomDpCover(PositionMixin, CustomDataPoint, CoverDataPointProtocol):
         """Compute static capabilities. Base cover supports position and stop."""
         return COVER_CAPABILITIES
 
+    def _get_position(self, *, level: float) -> int:
+        """Return the position of a level of the channel a command writes to."""
+        return self.level_to_position(level) or self._closed_position
+
+    def _has_other_pending_level(self, *, level: float) -> bool:
+        """Return if another level than the given one was commanded and is not reported yet."""
+        return any(round(pending_level, 4) != level for pending_level in self._pending_levels)
+
     def _levels_at(self, *, level: float) -> bool:
         """Return whether the written channel and the group channel both show the level."""
         return self._channel_level == level and self._group_level == level
@@ -273,17 +302,21 @@ class CustomDpWindowDrive(CustomDpCover):
     @property
     def _channel_position(self) -> int:
         """Return the position of the window drive channel."""
-        level = self._channel_level
-        if level == _WD_CLOSED_LEVEL:
-            level = _CLOSED_LEVEL
-        elif level == _CLOSED_LEVEL:
-            level = 0.01
-        return self.level_to_position(level) or self._closed_position
+        return self._get_position(level=self._channel_level)
 
     @property
     def current_position(self) -> int:
         """Return current position of cover."""
         return self._channel_position
+
+    @override
+    def _get_position(self, *, level: float) -> int:
+        """Return the position of a level of the window drive channel."""
+        if level == _WD_CLOSED_LEVEL:
+            level = _CLOSED_LEVEL
+        elif level == _CLOSED_LEVEL:
+            level = 0.01
+        return self.level_to_position(level) or self._closed_position
 
     async def _set_level(
         self,
@@ -347,6 +380,11 @@ class CustomDpBlind(CustomDpCover, TiltCoverDataPointProtocol):
     def _kept_tilt_level(self) -> float:
         """Return the tilt level a position-only command keeps, chosen as in _kept_level."""
         return float(self._dp_level_2.value) if self._dp_level_2.value is not None else self._group_tilt_level
+
+    @property
+    def _pending_tilt_levels(self) -> tuple[float, ...]:
+        """Return the commanded tilt levels that are not reported yet."""
+        return tuple(float(level) for level in self._dp_level_2.pending_command_values if level is not None)
 
     @property
     def _target_level(self) -> float | None:
@@ -546,6 +584,10 @@ class CustomDpBlind(CustomDpCover, TiltCoverDataPointProtocol):
         if self._dp_combined.is_hmtype and (
             combined_parameter := self._get_combined_value(level=level, tilt_level=tilt_level, keep_level=keep_level)
         ):
+            # The device reports the levels, not the combined parameter.
+            if not keep_level:
+                self._dp_level.begin_command(value=level)
+            self._dp_level_2.begin_command(value=tilt_level)
             # don't use collector for blind combined parameter
             await self._dp_combined.send_value(value=combined_parameter, collector=None)
             return
@@ -613,8 +655,12 @@ class CustomDpBlind(CustomDpCover, TiltCoverDataPointProtocol):
         await super().stop(collector=collector)
 
     def _tilt_positions_at(self, *, position: object) -> bool:
-        """Return whether the written channel and the group channel both show the tilt position."""
-        return self.current_channel_tilt_position == position and self.current_tilt_position == position
+        """Return whether the written channel, the group channel and a pending command show the tilt position."""
+        return (
+            self.current_channel_tilt_position == position
+            and self.current_tilt_position == position
+            and all((self.level_to_position(level) or 0) == position for level in self._pending_tilt_levels)
+        )
 
 
 class CustomDpIpBlind(CustomDpBlind):
@@ -728,13 +774,12 @@ class CustomDpGarage(PositionMixin, CustomDataPoint, GarageDataPointProtocol):
         """Return the cover capabilities."""
         return self._compute_capabilities()
 
-    @bind_collector
+    @bind_collector(enabled=False)
     async def close(self, *, collector: CallParameterCollector | None = None) -> None:
         """Close the garage door."""
         if not self.is_state_change(close=True):
             return
-        await self._dp_door_command.send_value(value=GarageDoorCommand.CLOSE, collector=collector)
-        self._dp_door_mode.note_command(command=GarageDoorCommand.CLOSE)
+        await self._send_door_command(command=GarageDoorCommand.CLOSE, collector=collector)
 
     @override
     def is_state_change(self, **kwargs: Unpack[StateChangeArgs]) -> bool:
@@ -745,17 +790,24 @@ class CustomDpGarage(PositionMixin, CustomDataPoint, GarageDataPointProtocol):
             return True
         if kwargs.get(_StateChangeArg.CLOSE) is not None and self.current_position != _CoverPosition.CLOSED:
             return True
+        # The reported state is not the final one while another door command is unconfirmed.
+        for arg, command in (
+            (_StateChangeArg.OPEN, GarageDoorCommand.OPEN),
+            (_StateChangeArg.VENT, GarageDoorCommand.PARTIAL_OPEN),
+            (_StateChangeArg.CLOSE, GarageDoorCommand.CLOSE),
+        ):
+            if kwargs.get(arg) is not None and self._dp_door_command.has_diverging_command(value=command):
+                return True
         return super().is_state_change(**kwargs)
 
-    @bind_collector
+    @bind_collector(enabled=False)
     async def open(self, *, collector: CallParameterCollector | None = None) -> None:
         """Open the garage door."""
         if not self.is_state_change(open=True):
             return
-        await self._dp_door_command.send_value(value=GarageDoorCommand.OPEN, collector=collector)
-        self._dp_door_mode.note_command(command=GarageDoorCommand.OPEN)
+        await self._send_door_command(command=GarageDoorCommand.OPEN, collector=collector)
 
-    @bind_collector
+    @bind_collector(enabled=False)
     async def set_position(
         self,
         *,
@@ -776,20 +828,24 @@ class CustomDpGarage(PositionMixin, CustomDataPoint, GarageDataPointProtocol):
     @bind_collector(enabled=False, priority=CommandPriority.CRITICAL)
     async def stop(self, *, collector: CallParameterCollector | None = None) -> None:
         """Stop the device if in motion."""
-        await self._dp_door_command.send_value(value=GarageDoorCommand.STOP, collector=collector)
-        self._dp_door_mode.note_command(command=GarageDoorCommand.STOP)
+        await self._send_door_command(command=GarageDoorCommand.STOP, collector=collector)
 
-    @bind_collector
+    @bind_collector(enabled=False)
     async def vent(self, *, collector: CallParameterCollector | None = None) -> None:
         """Move the garage door to vent position."""
         if not self.is_state_change(vent=True):
             return
-        await self._dp_door_command.send_value(value=GarageDoorCommand.PARTIAL_OPEN, collector=collector)
-        self._dp_door_mode.note_command(command=GarageDoorCommand.PARTIAL_OPEN)
+        await self._send_door_command(command=GarageDoorCommand.PARTIAL_OPEN, collector=collector)
 
     def _compute_capabilities(self) -> CoverCapabilities:
         """Compute static capabilities. Garage doors support position, stop, and vent."""
         return GARAGE_CAPABILITIES
+
+    async def _send_door_command(self, *, command: GarageDoorCommand, collector: CallParameterCollector | None) -> None:
+        """Send a door command, and show its mode unless the command failed or a newer one has replaced it."""
+        sent_values = await self._dp_door_command.send_value(value=command, collector=collector)
+        if sent_values or collector is not None:
+            self._dp_door_mode.note_command(command=command)
 
 
 # =============================================================================

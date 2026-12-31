@@ -15,6 +15,7 @@ import asyncio
 from collections.abc import Mapping
 from datetime import datetime
 import logging
+import math
 import time
 from typing import TYPE_CHECKING, Any, Final
 
@@ -23,8 +24,8 @@ from aiohomematic.central.events import ClientStateChangedEvent, SystemStatusCha
 from aiohomematic.client._rpc_errors import exception_to_failure_reason
 from aiohomematic.client.backends.capabilities import BackendCapabilities
 from aiohomematic.client.backends.protocol import BackendOperationsProtocol
-from aiohomematic.client.circuit_breaker import CircuitBreaker
-from aiohomematic.client.command_retry import CommandRetryHandler
+from aiohomematic.client.circuit_breaker import CircuitBreaker, critical_call
+from aiohomematic.client.command_retry import CommandRetryHandler, PendingCommand
 from aiohomematic.client.command_throttle import CommandPriority, CommandThrottle
 from aiohomematic.client.config import InterfaceConfig
 from aiohomematic.client.request_coalescer import RequestCoalescer, make_coalesce_key
@@ -67,6 +68,7 @@ from aiohomematic.interfaces.client import ClientDependenciesProtocol, ClientPro
 from aiohomematic.model.support import convert_value
 from aiohomematic.property_decorators import DelegatedProperty
 from aiohomematic.store.dynamic import CommandTracker, PingPongTracker
+from aiohomematic.store.dynamic.ping_pong import create_ping_token
 from aiohomematic.store.types import IncidentSeverity, IncidentType
 from aiohomematic.support import extract_exc_args, supports_rx_mode
 from aiohomematic.support.address import get_device_address, is_channel_address, is_paramset_key
@@ -92,6 +94,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
 
     __slots__ = (
         "_backend",
+        "_callback_url_released",
         "_central",
         "_command_retry_handler",
         "_command_throttle",
@@ -143,6 +146,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
             event_key=backend.interface_id,
             handler=self._on_client_state_changed_event,
         )
+        self._callback_url_released: bool = False
         self._connection_error_count: int = 0
         self._is_callback_alive: bool = True
         self._reconnect_attempts: int = 0
@@ -188,6 +192,19 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         """Provide information."""
         return f"interface_id: {self.interface_id}"
 
+    @staticmethod
+    def _check_finite(*, parameter: str, value: Any) -> None:
+        """Raise ValidationException for a number no device can take."""
+        if isinstance(value, float) and not math.isfinite(value):
+            raise InterfaceClient._invalid_value_error(parameter=parameter, parameter_type=ParameterType.FLOAT)
+
+    @staticmethod
+    def _invalid_value_error(*, parameter: str, parameter_type: ParameterType) -> ValidationException:
+        """Return the exception for a value that does not fit the type of the parameter."""
+        return ValidationException(
+            i18n.tr(key="exception.client.parameter.value_invalid", parameter=parameter, parameter_type=parameter_type)
+        )
+
     all_circuit_breakers_closed: Final = DelegatedProperty[bool](path="_backend.all_circuit_breakers_closed")
     available: Final = DelegatedProperty[bool](path="_state_machine.is_available")
     capabilities: Final = DelegatedProperty[BackendCapabilities](path="_backend.capabilities")
@@ -205,6 +222,11 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
     state_machine: Final = DelegatedProperty[ClientStateMachine](path="_state_machine")
     system_information: Final = DelegatedProperty[SystemInformation](path="_backend.system_information")
     version: Final = DelegatedProperty[str](path="_version")
+
+    @property
+    def _callback_id(self) -> str:
+        """Return the id used towards the backend, which it sends back with every callback."""
+        return self._central.cache_coordinator.callback_id_store.get_callback_id(interface_id=self.interface_id)
 
     @property
     def in_flight_commands(self) -> Mapping[DataPointKey, Any]:
@@ -260,10 +282,10 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         """Check if proxy is still initialized."""
         try:
             dt_now = datetime.now()
-            caller_id: str | None = None
+            caller_id = self._callback_id if self._backend.capabilities.rpc_callback else None
             if handle_ping_pong and self._backend.capabilities.ping_pong and self.is_initialized:
-                token = dt_now.strftime(format=DATETIME_FORMAT_MILLIS)
-                caller_id = f"{self.interface_id}#{token}"
+                token = create_ping_token(timestamp=dt_now)
+                caller_id = f"{self._callback_id}#{token}"
                 # Register token BEFORE sending ping to avoid race condition:
                 # CCU may respond with PONG before await returns
                 self._ping_pong_tracker.handle_send_ping(ping_token=token)
@@ -335,6 +357,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
             )
             return ProxyInitState.DE_INIT_FAILED
 
+        self._callback_url_released = True
         self.modified_at = INIT_DATETIME
         return ProxyInitState.DE_INIT_SUCCESS
 
@@ -760,6 +783,8 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
             self._mark_all_devices_forced_availability(forced_availability=ForcedDeviceAvailability.FORCE_FALSE)
             return ProxyInitState.INIT_FAILED
 
+        await self.release_callback_url()
+
         # Record modified_at before init to detect callback during init
         # This is used to work around VirtualDevices service bug where init()
         # times out but listDevices callback was successfully received
@@ -769,7 +794,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
             self._ping_pong_tracker.clear()
             init_url = self._get_init_url()
             _LOGGER.debug("PROXY_INIT: init('%s', '%s')", init_url, self.interface_id)
-            await self._backend.init_proxy(init_url=init_url, interface_id=self.interface_id)
+            await self._backend.init_proxy(init_url=init_url, interface_id=self._callback_id)
             init_success = True
         except BaseHomematicException as bhexc:
             # Check if we received a callback during init (modified_at was updated)
@@ -813,13 +838,18 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         if self._state_machine.is_failed or self._state_machine.state == ClientState.RECONNECTING:
             return False
 
+        # Two things must hold: events arrive, and the backend answers the pings. Events alone
+        # do not show that the registration of this client still exists.
+        now = time.monotonic()
+        last_event_monotonic = self._central.event_coordinator.get_last_event_monotonic_for_interface(
+            interface_id=self.interface_id
+        )
+        unanswered_since = self._ping_pong_tracker.unanswered_since
         if (
-            last_event_monotonic := self._central.event_coordinator.get_last_event_monotonic_for_interface(
-                interface_id=self.interface_id
-            )
+            alive_until := min((ts for ts in (last_event_monotonic, unanswered_since) if ts is not None), default=None)
         ) is not None:
             callback_warn = self._central.config.timeout_config.callback_warn_interval
-            if (seconds_since_last_event := time.monotonic() - last_event_monotonic) > callback_warn:
+            if (seconds_since_last_event := now - alive_until) > callback_warn:
                 if self._is_callback_alive:
                     self._central.event_bus.publish_sync(
                         event=SystemStatusChangedEvent(
@@ -835,11 +865,12 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
                             interface_id=self.interface_id
                         ),
                     )
+                seconds = int(seconds_since_last_event)
                 _LOGGER.error(
-                    i18n.tr(
-                        key="log.client.is_callback_alive.no_events",
-                        interface_id=self.interface_id,
-                        seconds=int(seconds_since_last_event),
+                    i18n.tr(key="log.client.is_callback_alive.no_pong", interface_id=self.interface_id, seconds=seconds)
+                    if last_event_monotonic is None or now - last_event_monotonic <= callback_warn
+                    else i18n.tr(
+                        key="log.client.is_callback_alive.no_events", interface_id=self.interface_id, seconds=seconds
                     )
                 )
                 return False
@@ -886,7 +917,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         """List devices of the backend."""
         return await self._backend.list_devices()
 
-    @inspector(re_raise=False, no_raise_return=set())
+    @inspector
     async def put_paramset(  # noqa: C901 - linear RPC flow: priority/validation/throttle/retry/post-callback handling cannot be meaningfully split without losing context
         self,
         *,
@@ -900,7 +931,16 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         purge_addresses: frozenset[str] = frozenset(),
         retry: bool = True,
     ) -> set[DP_KEY_VALUE]:
-        """Set paramsets manually."""
+        """
+        Set paramsets manually.
+
+        Return the sent values, or an empty set if a newer command replaced this one and for
+        link paramsets.
+
+        Raises:
+            ClientException: If the command is invalid, refused or not answered.
+
+        """
         # Default to HIGH priority if not specified
         if priority is None:
             priority = CommandPriority.HIGH
@@ -913,8 +953,11 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         # Determine if this is a LINK call (needed for early return logic)
         is_link_call = is_channel_address(address=paramset_key_or_link_address)
         checked_values = values
+        command: PendingCommand | None = None
 
         try:
+            for parameter, value in values.items():
+                self._check_finite(parameter=parameter, value=value)
             # Validate values if requested (skip for LINK paramsets as they are not cached)
             if check_against_pd:
                 # Determine paramset key type
@@ -937,6 +980,15 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
                 else:
                     raise ClientException(i18n.tr(key="exception.client.paramset_key.invalid"))
 
+            # Register the command before any wait: from here on it replaces the older commands
+            # for its parameters, and a newer one can replace it.
+            command = self._command_retry_handler.register_command(
+                channel_address=channel_address,
+                paramset_key=paramset_key_or_link_address,
+                parameters=frozenset(values),
+                drop_unsent=priority == CommandPriority.CRITICAL,
+            )
+
             # Acquire command throttle with priority
             await self._command_throttle.acquire(
                 priority=priority, device_address=channel_address, purge_addresses=purge_addresses
@@ -952,13 +1004,22 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
             )
 
             # Define the backend operation as a retryable callable
+            superseded_parameters = command.superseded_parameters
+            sent_values = checked_values
+            is_repetition = False
+
             async def _do_put_paramset() -> None:
+                nonlocal is_repetition, sent_values
+                if is_repetition:
+                    # Settings a newer command has written in the meantime are not repeated
+                    sent_values = {k: v for k, v in checked_values.items() if k not in superseded_parameters}
+                is_repetition = True
                 if rx_mode and (device := self._central.device_coordinator.get_device(address=channel_address)):
                     if supports_rx_mode(command_rx_mode=rx_mode, rx_modes=device.rx_modes):
                         await self._backend.put_paramset(
                             channel_address=channel_address,
                             paramset_key=paramset_key_or_link_address,
-                            values=checked_values,
+                            values=sent_values,
                             rx_mode=rx_mode,
                         )
                     else:
@@ -967,7 +1028,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
                     await self._backend.put_paramset(
                         channel_address=channel_address,
                         paramset_key=paramset_key_or_link_address,
-                        values=checked_values,
+                        values=sent_values,
                         rx_mode=rx_mode,
                     )
 
@@ -985,12 +1046,15 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
 
             try:
                 # Execute with retry (or directly if disabled)
-                await self._command_retry_handler.execute_with_retry(
-                    operation=_do_put_paramset,
-                    dpk=dpk,
-                    retry=retry,
-                )
+                with critical_call(active=priority == CommandPriority.CRITICAL):
+                    await self._command_retry_handler.execute_with_retry(
+                        operation=_do_put_paramset,
+                        dpk=dpk,
+                        retry=retry,
+                        command=command,
+                    )
             finally:
+                self._command_retry_handler.release_command(command=command)
                 if not is_link_call:
                     self._clear_in_flight_paramset(
                         channel_address=channel_address,
@@ -1006,7 +1070,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
             dpk_values = self._last_value_send_tracker.add_put_paramset(
                 channel_address=channel_address,
                 paramset_key=ParamsetKey(paramset_key_or_link_address),
-                values=checked_values,
+                values=sent_values,
             )
             self._write_unconfirmed_value(dpk_values=dpk_values)
 
@@ -1030,7 +1094,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
 
         except CommandSupersededError:
             _LOGGER.debug(
-                "PUT_PARAMSET: Command for %s superseded by CRITICAL command",
+                "PUT_PARAMSET: Command for %s superseded by a newer command",
                 channel_address,
             )
             return set()
@@ -1040,12 +1104,15 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
                     key="exception.client.put_paramset.failed",
                     channel_address=channel_address,
                     paramset_key=paramset_key_or_link_address,
-                    values=values,
+                    parameters=", ".join(values),
                     reason=extract_exc_args(exc=bhexc),
                 )
             ) from bhexc
         else:
             return dpk_values
+        finally:
+            if command is not None:
+                self._command_retry_handler.release_command(command=command)
 
     async def reconnect(self) -> bool:
         """Re-init all RPC clients with exponential backoff."""
@@ -1092,6 +1159,31 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         """Reinitialize proxy."""
         await self.deinit_proxy()
         return await self.init_proxy()
+
+    async def release_callback_url(self) -> None:
+        """
+        Remove the registration that the backend may still hold for the callback URL.
+
+        A process that ended without de-initializing leaves its registration behind.
+        rfd and hs485d identify a registration by its URL and keep the id of the first
+        ``init()`` (OpenCCU-Base, HSSManager::PlatformInit), so their events would go on
+        carrying the id of the old registration. Done once per client: afterwards the
+        URL is only registered with the id of this client.
+        """
+        if self._callback_url_released or not self._backend.capabilities.rpc_callback:
+            return
+        try:
+            await self._backend.deinit_proxy(init_url=self._get_init_url())
+        except BaseHomematicException as bhexc:
+            # init() is tried regardless and reports a backend that does not answer.
+            _LOGGER.debug(
+                "RELEASE_CALLBACK_URL failed: %s [%s] for %s",
+                bhexc.name,
+                extract_exc_args(exc=bhexc),
+                self.interface_id,
+            )
+            return
+        self._callback_url_released = True
 
     async def remove_link(self, *, sender_address: str, receiver_address: str) -> None:
         """Remove a link between two devices."""
@@ -1170,7 +1262,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         """Set a system variable on the backend."""
         return await self._backend.set_system_variable(name=legacy_name, value=value)
 
-    @inspector(re_raise=False, no_raise_return=set())
+    @inspector
     async def set_value(
         self,
         *,
@@ -1185,7 +1277,15 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         purge_addresses: frozenset[str] = frozenset(),
         retry: bool = True,
     ) -> set[DP_KEY_VALUE]:
-        """Set single value on paramset VALUES."""
+        """
+        Set single value on paramset VALUES.
+
+        Return the sent values, or an empty set if a newer command replaced this one.
+
+        Raises:
+            ClientException: If the command is invalid, refused or not answered.
+
+        """
         # Default to HIGH priority if not specified
         if priority is None:
             priority = CommandPriority.HIGH
@@ -1209,7 +1309,9 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
                 self._command_retry_handler.cancel_retries_for_device(device_address=addr)
 
         dpk_values: set[DP_KEY_VALUE] = set()
+        command: PendingCommand | None = None
         try:
+            self._check_finite(parameter=parameter, value=value)
             # Validate and convert value if requested
             checked_value = (
                 self._check_set_value(
@@ -1220,6 +1322,15 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
                 )
                 if check_against_pd
                 else value
+            )
+
+            # Register the command before any wait: from here on it replaces the older commands
+            # for its parameters, and a newer one can replace it.
+            command = self._command_retry_handler.register_command(
+                channel_address=channel_address,
+                paramset_key=ParamsetKey.VALUES,
+                parameters=frozenset({parameter}),
+                drop_unsent=priority == CommandPriority.CRITICAL,
             )
 
             # Acquire command throttle with priority
@@ -1261,12 +1372,15 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
 
             try:
                 # Execute with retry (or directly if disabled)
-                await self._command_retry_handler.execute_with_retry(
-                    operation=_do_set_value,
-                    dpk=dpk,
-                    retry=retry,
-                )
+                with critical_call(active=priority == CommandPriority.CRITICAL):
+                    await self._command_retry_handler.execute_with_retry(
+                        operation=_do_set_value,
+                        dpk=dpk,
+                        retry=retry,
+                        command=command,
+                    )
             finally:
+                self._command_retry_handler.release_command(command=command)
                 self._clear_in_flight_value(dpk=dpk, value=checked_value)
 
             # Store the sent value and write unconfirmed value for UI feedback
@@ -1285,7 +1399,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
                 )
         except CommandSupersededError:
             _LOGGER.debug(
-                "SET_VALUE: Command for %s/%s superseded by CRITICAL command",
+                "SET_VALUE: Command for %s/%s superseded by a newer command",
                 channel_address,
                 parameter,
             )
@@ -1296,10 +1410,12 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
                     key="exception.client.set_value.failed",
                     channel_address=channel_address,
                     parameter=parameter,
-                    value=value,
                     reason=extract_exc_args(exc=bhexc),
                 )
             ) from bhexc
+        finally:
+            if command is not None:
+                self._command_retry_handler.release_command(command=command)
         return dpk_values
 
     async def stop(self) -> None:
@@ -1503,7 +1619,12 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
                 )
             # Only build a tuple if a value list exists
             pd_value_list = tuple(parameter_data["VALUE_LIST"]) if parameter_data.get("VALUE_LIST") else None
-            converted_value = convert_value(value=value, target_type=pd_type, value_list=pd_value_list)
+            try:
+                converted_value = convert_value(value=value, target_type=pd_type, value_list=pd_value_list)
+            except (TypeError, ValueError, OverflowError) as err:
+                raise self._invalid_value_error(parameter=parameter, parameter_type=pd_type) from err
+            if converted_value is None and value is not None:
+                raise self._invalid_value_error(parameter=parameter, parameter_type=pd_type)
 
             # Validate MIN/MAX constraints for numeric types
             if pd_type in (ParameterType.INTEGER, ParameterType.FLOAT) and converted_value is not None:
@@ -1519,7 +1640,6 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
                         i18n.tr(
                             key="exception.client.parameter.value_below_min",
                             parameter=parameter,
-                            value=converted_value,
                             min_value=pd_min,
                         )
                     )
@@ -1528,7 +1648,6 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
                         i18n.tr(
                             key="exception.client.parameter.value_above_max",
                             parameter=parameter,
-                            value=converted_value,
                             max_value=pd_max,
                         )
                     )

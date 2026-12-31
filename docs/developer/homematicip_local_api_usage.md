@@ -101,7 +101,7 @@ The CentralUnit is the primary entry point for all integration operations.
 - **`fetch_program_data`** - Fetch CCU programs
 - **`fetch_sysvar_data`** - Fetch system variables
 - **`get_system_variable`** - Get system variable by name
-- **`set_system_variable`** - Set system variable value
+- **`set_system_variable`** - Set system variable value. A text with a line break or another control character raises a `ValidationException`
 - **`program_data_points`** - Dictionary of program data points
 - **`sysvar_data_points`** - Dictionary of system variable data points
 
@@ -335,7 +335,7 @@ BaseDataPoint is the core class for all device parameters and controls.
 - **`current_tilt_position`** - Current tilt position (blinds only)
 - **`current_channel_position`** - Channel-specific position
 - **`current_channel_tilt_position`** - Channel-specific tilt position (blinds only)
-- **`is_closed`** - Closed state
+- **`is_closed`** - Closed state (`None` while the level is not known)
 - **`is_opening`** - Opening state
 - **`is_closing`** - Closing state
 - **`is_jammed`** - Jammed state
@@ -350,7 +350,7 @@ BaseDataPoint is the core class for all device parameters and controls.
 
 **Lock Operations:**
 
-- **`is_locked`** - Locked state
+- **`is_locked`** - Locked state (`None` while the state is not known)
 - **`is_locking`** - Locking in progress
 - **`is_opening`** - Opening (latch pull) in progress
 - **`is_unlocking`** - Unlocking in progress

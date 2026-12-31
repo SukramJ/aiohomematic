@@ -62,7 +62,7 @@ parameter values across all supported devices.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextvars import Token
 from datetime import datetime, timedelta
 from functools import partial, wraps
@@ -110,6 +110,7 @@ from aiohomematic.context import (
     reset_request_context,
     set_request_context,
 )
+from aiohomematic.converter import CONVERTABLE_PARAMETERS
 from aiohomematic.decorators import get_service_calls, inspector
 from aiohomematic.exceptions import BaseHomematicException
 from aiohomematic.interfaces import (
@@ -643,6 +644,8 @@ class BaseParameterDataPoint[
         "_cached__enabled_by_channel_operation_mode",
         "_cached_quantity",
         "_cached_value_behavior",
+        "_command_id",
+        "_commanded_value",
         "_current_value",
         "_default",
         "_description",
@@ -724,6 +727,10 @@ class BaseParameterDataPoint[
         self._last_non_default_value: ParameterT | None = None
         self._unconfirmed_value: ParameterT | None = None
 
+        # The value commanded last until it is reported, and the number of that command
+        self._commanded_value: ParameterT | None = None
+        self._command_id: int = 0
+
         # Optimistic state management
         self._optimistic: Final[OptimisticValueTracker[ParameterT]] = OptimisticValueTracker()
 
@@ -768,6 +775,13 @@ class BaseParameterDataPoint[
             # Subscribe to STATUS parameter updates
             # Note: Subscription happens later after device is fully registered
             self._status_unsubscriber: CallableAny | None = None
+
+    @staticmethod
+    def _values_mismatch(*, optimistic: Any, actual: Any) -> bool:
+        """Check if optimistic and actual values differ, rounding floats to 2 decimals."""
+        if isinstance(optimistic, float) and isinstance(actual, float):
+            return round(optimistic, 2) != round(actual, 2)
+        return optimistic != actual  # type: ignore[no-any-return]
 
     default: Final = DelegatedProperty[ParameterT](path="_default")
     description: Final = DelegatedProperty[str | None](path="_description")
@@ -935,6 +949,20 @@ class BaseParameterDataPoint[
         return self._optimistic.age
 
     @property
+    def pending_command_values(self) -> tuple[ParameterT, ...]:
+        """
+        Return the commanded values that are not reported yet.
+
+        While there are any, the reported value alone does not tell the state: a command can still
+        be on its way, or its report is missing.
+        """
+        return tuple(
+            value
+            for value in (self._commanded_value, self._optimistic.value, self.unconfirmed_last_value_send)
+            if value is not None
+        )
+
+    @property
     def state_uncertain(self) -> bool:
         """Return if the state is uncertain."""
         return self._state_uncertain
@@ -1072,9 +1100,22 @@ class BaseParameterDataPoint[
         self.publish_data_point_updated_event()
         self._schedule_optimistic_rollback(timeout=self._central_info.config.timeout_config.optimistic_update_timeout)
 
+    def begin_command(self, *, value: ParameterT) -> int:
+        """Note that the value is being commanded, and return the number of the command."""
+        self._commanded_value = value
+        self._command_id += 1
+        return self._command_id
+
     @abstractmethod
     async def event(self, *, value: Any, received_at: datetime) -> None:
         """Handle event for which this handler has subscribed."""
+
+    def fail_command(self, *, command_id: int, error: str) -> None:
+        """Roll back the optimistic value of a failed command, unless a newer command has replaced it."""
+        if self.is_latest_command(command_id=command_id):
+            self.rollback_optimistic_value(reason="send_error", error=error)
+        else:
+            self._optimistic.withdraw_send()
 
     def force_to_sensor(self) -> None:
         """Change the category of the data_point."""
@@ -1126,6 +1167,17 @@ class BaseParameterDataPoint[
             parameter=self._parameter,
             value=value,
         )
+
+    def has_diverging_command(self, *, value: ParameterT) -> bool:
+        """Return if another value than the given one was commanded and is not reported yet."""
+        return any(
+            self._values_mismatch(optimistic=commanded_value, actual=value)
+            for commanded_value in self.pending_command_values
+        )
+
+    def is_latest_command(self, *, command_id: int) -> bool:
+        """Return if no newer command was issued for this data point."""
+        return self._command_id == command_id
 
     @inspector(re_raise=False)
     async def load_data_point_value(self, *, call_source: CallSource, direct_call: bool = False) -> None:
@@ -1223,8 +1275,6 @@ class BaseParameterDataPoint[
             i18n.tr(
                 key="log.model.data_point.optimistic_rollback",
                 full_name=self.full_name,
-                optimistic_value=self._optimistic.value,
-                previous_value=self._optimistic.previous_value,
                 reason=reason,
                 age=age,
             )
@@ -1292,6 +1342,15 @@ class BaseParameterDataPoint[
 
         self._status_value = new_status
         self.publish_data_point_updated_event()
+
+    def withdraw_command(self, *, command_id: int) -> None:
+        """Drop the optimistic value of a command that a newer one has replaced before it was carried out."""
+        if not self.is_latest_command(command_id=command_id):
+            self._optimistic.withdraw_send()
+            return
+        if self._optimistic.is_active:
+            self._optimistic.rollback()
+            self.publish_data_point_updated_event()
 
     def write_unconfirmed_value(self, *, value: Any, write_at: datetime) -> None:
         """Update the unconfirmed value of the data point."""
@@ -1372,6 +1431,10 @@ class BaseParameterDataPoint[
                             parameter=self._parameter,
                         )
                     )
+        if self._commanded_value is not None and not self._values_mismatch(
+            optimistic=self._commanded_value, actual=new_value
+        ):
+            self._commanded_value = None
         if old_value == new_value:
             self._set_refreshed_at(refreshed_at=write_at)
         else:
@@ -1473,13 +1536,12 @@ class BaseParameterDataPoint[
                     ),
                 )
             return cast(ParameterT, convert_value(value=value, target_type=self._type, value_list=self.values))
-        except ValueError, TypeError:  # pragma: no cover
+        except ValueError, TypeError, OverflowError:  # pragma: no cover
             _LOGGER.debug(
-                "CONVERT_VALUE: conversion failed for %s, %s, %s, value: [%s]",
+                "CONVERT_VALUE: conversion failed for %s, %s, %s",
                 self._device.interface_id,
                 self._channel.address,
                 self._parameter,
-                value,
             )
             return None  # type: ignore[return-value]
 
@@ -1645,6 +1707,15 @@ class BaseParameterDataPoint[
 BaseParameterDataPointAny: TypeAlias = BaseParameterDataPoint[Any, Any]
 
 
+def is_superseded_result(*, sent_values: set[DP_KEY_VALUE], parameters: Collection[str]) -> bool:
+    """
+    Return if a command returned no sent values because a newer command has replaced it.
+
+    A combined parameter can be sent without its content being known, which returns no values either.
+    """
+    return not sent_values and not any(parameter in CONVERTABLE_PARAMETERS for parameter in parameters)
+
+
 class CallParameterCollector:
     """Create a Paramset based on given generic data point."""
 
@@ -1689,9 +1760,16 @@ class CallParameterCollector:
             self._priority = dp_priority
 
     async def send_data(self, *, wait_for_callback: int | None) -> set[DP_KEY_VALUE]:
-        """Send data to the backend."""
+        """
+        Send data to the backend.
+
+        The paramsets of a collector form one command. If one of them fails or is replaced by a
+        newer command, the remaining ones are not sent.
+        """
         # Apply deferred optimistic updates before sending
+        commands: dict[DataPointKey, tuple[BaseParameterDataPointAny, int]] = {}
         for dp, value, _retry in self._collected_data_points:
+            commands[dp.dpk] = (dp, dp.begin_command(value=value))
             dp.apply_optimistic_value(value=value)
 
         # Determine retry: use explicit override if any was provided, otherwise derive from _retryable.
@@ -1711,34 +1789,70 @@ class CallParameterCollector:
 
         dpk_values: set[DP_KEY_VALUE] = set()
         priority = self._priority if self._priority is not None else CommandPriority.HIGH
-        for paramset_key, paramsets in self._paramsets.items():
-            for _, paramset_no in sorted(paramsets.items()):
-                for channel_address, paramset in paramset_no.items():
-                    dpk_values.update(
-                        await self._send_paramset(
-                            channel_address=channel_address,
-                            paramset_key=paramset_key,
-                            paramset=paramset,
-                            wait_for_callback=wait_for_callback,
-                            priority=priority,
-                            purge_addresses=purge_addresses,
-                            retry=retry,
-                        )
-                    )
+        pending = [
+            (paramset_key, channel_address, paramset)
+            for paramset_key, paramsets in self._paramsets.items()
+            for _, paramset_no in sorted(paramsets.items())
+            for channel_address, paramset in paramset_no.items()
+        ]
+        is_first = True
+        while pending:
+            paramset_key, channel_address, paramset = pending[0]
+            if not is_first and not self._is_latest_command(commands=commands, paramset=pending[0]):
+                break
+            try:
+                sent_values = await self._send_paramset(
+                    channel_address=channel_address,
+                    paramset_key=paramset_key,
+                    paramset=paramset,
+                    wait_for_callback=wait_for_callback,
+                    priority=priority,
+                    purge_addresses=purge_addresses,
+                    retry=retry,
+                )
+            except Exception as err:
+                # Roll back optimistic values immediately on send error (after all retries
+                # are exhausted). Mirrors the direct-send path in GenericDataPoint.send_value;
+                # without this the optimistic value would linger until the 30s timeout (#3238).
+                for dp, command_id in self._get_commands(commands=commands, paramsets=pending):
+                    dp.fail_command(command_id=command_id, error=str(err))
+                raise
+            if is_superseded_result(sent_values=sent_values, parameters=paramset):
+                break
+            dpk_values.update(sent_values)
+            del pending[0]
+            is_first = False
+        for dp, command_id in self._get_commands(commands=commands, paramsets=pending):
+            dp.withdraw_command(command_id=command_id)
         return dpk_values
 
-    def _rollback_optimistic_for_paramset(
+    def _get_commands(
         self,
         *,
-        channel_address: str,
-        paramset_key: ParamsetKey,
-        paramset: dict[str, Any],
-        error: str,
-    ) -> None:
-        """Roll back optimistic values for the data points contained in a failed paramset send."""
-        for dp, _value, _retry in self._collected_data_points:
-            if dp.channel.address == channel_address and dp.paramset_key == paramset_key and dp.parameter in paramset:
-                dp.rollback_optimistic_value(reason="send_error", error=error)
+        commands: Mapping[DataPointKey, tuple[BaseParameterDataPointAny, int]],
+        paramsets: Sequence[tuple[ParamsetKey, str, Mapping[str, Any]]],
+    ) -> tuple[tuple[BaseParameterDataPointAny, int], ...]:
+        """Return the commands of the data points contained in the paramsets."""
+        return tuple(
+            (dp, command_id)
+            for dp, command_id in commands.values()
+            if any(
+                dp.channel.address == channel_address and dp.paramset_key == paramset_key and dp.parameter in paramset
+                for paramset_key, channel_address, paramset in paramsets
+            )
+        )
+
+    def _is_latest_command(
+        self,
+        *,
+        commands: Mapping[DataPointKey, tuple[BaseParameterDataPointAny, int]],
+        paramset: tuple[ParamsetKey, str, Mapping[str, Any]],
+    ) -> bool:
+        """Return if no newer command was issued for a data point of the paramset."""
+        return all(
+            dp.is_latest_command(command_id=command_id)
+            for dp, command_id in self._get_commands(commands=commands, paramsets=(paramset,))
+        )
 
     async def _send_paramset(
         self,
@@ -1752,20 +1866,9 @@ class CallParameterCollector:
         retry: bool = True,
     ) -> set[DP_KEY_VALUE]:
         """Send a single paramset via set_value or put_paramset."""
-        try:
-            if len(paramset) == 1:
-                parameter, value = next(iter(paramset.items()))
-                if purge_addresses:
-                    return await self._client.set_value(
-                        channel_address=channel_address,
-                        paramset_key=paramset_key,
-                        parameter=parameter,
-                        value=value,
-                        wait_for_callback=wait_for_callback,
-                        priority=priority,
-                        purge_addresses=purge_addresses,
-                        retry=retry,
-                    )
+        if len(paramset) == 1:
+            parameter, value = next(iter(paramset.items()))
+            if purge_addresses:
                 return await self._client.set_value(
                     channel_address=channel_address,
                     paramset_key=paramset_key,
@@ -1773,37 +1876,36 @@ class CallParameterCollector:
                     value=value,
                     wait_for_callback=wait_for_callback,
                     priority=priority,
-                    retry=retry,
-                )
-            if purge_addresses:
-                return await self._client.put_paramset(
-                    channel_address=channel_address,
-                    paramset_key_or_link_address=paramset_key,
-                    values=paramset,
-                    wait_for_callback=wait_for_callback,
-                    priority=priority,
                     purge_addresses=purge_addresses,
                     retry=retry,
                 )
+            return await self._client.set_value(
+                channel_address=channel_address,
+                paramset_key=paramset_key,
+                parameter=parameter,
+                value=value,
+                wait_for_callback=wait_for_callback,
+                priority=priority,
+                retry=retry,
+            )
+        if purge_addresses:
             return await self._client.put_paramset(
                 channel_address=channel_address,
                 paramset_key_or_link_address=paramset_key,
                 values=paramset,
                 wait_for_callback=wait_for_callback,
                 priority=priority,
+                purge_addresses=purge_addresses,
                 retry=retry,
             )
-        except Exception as err:
-            # Roll back optimistic values immediately on send error (after all retries
-            # are exhausted). Mirrors the direct-send path in GenericDataPoint.send_value;
-            # without this the optimistic value would linger until the 30s timeout (#3238).
-            self._rollback_optimistic_for_paramset(
-                channel_address=channel_address,
-                paramset_key=paramset_key,
-                paramset=paramset,
-                error=str(err),
-            )
-            raise
+        return await self._client.put_paramset(
+            channel_address=channel_address,
+            paramset_key_or_link_address=paramset_key,
+            values=paramset,
+            wait_for_callback=wait_for_callback,
+            priority=priority,
+            retry=retry,
+        )
 
 
 @overload

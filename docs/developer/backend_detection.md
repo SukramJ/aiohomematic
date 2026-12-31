@@ -32,14 +32,16 @@ The detection probes the following ports:
 
 For CCU backends, JSON-RPC is also queried on:
 
-- Port 80 (HTTP)
 - Port 443 (HTTPS)
+- Port 80 (HTTP), only if the backend was found on a port without TLS
 
 ## Detection Algorithm
 
 ```
-1. Probe XML-RPC ports in order (non-TLS first, then TLS)
-2. For each port:
+1. Probe the XML-RPC ports with TLS, all at once
+2. If none of them answers: probe the ports without TLS, one after the other,
+   first without credentials, and with them only if the backend asks for them
+   For each port:
    a. Call system.listMethods() to verify connection
    b. Call getVersion() if available
    c. Determine backend type from version string
@@ -51,6 +53,10 @@ For CCU backends, JSON-RPC is also queried on:
    - Query JSON-RPC for available interfaces
    - Return with discovered interfaces
 ```
+
+The result has `tls=True` whenever a port with TLS answers, also if the ports without TLS are open too.
+
+If a backend offers no TLS and asks for a login, user name and password are sent unencrypted.
 
 ## Usage
 
@@ -160,10 +166,10 @@ All detection operations are logged at INFO level:
 
 ```
 detect_backend: Starting detection for host 192.168.1.100
-detect_backend: Probing 192.168.1.100:2010 (TLS=False, interface=HmIP-RF)
-detect_backend: Found version '3.61.345' on port 2010
+detect_backend: Probing 192.168.1.100:42010 (TLS=True, interface=HmIP-RF)
+detect_backend: Found version '3.61.345' on port 42010
 detect_backend: Detected backend type: CCU
-detect_backend: Querying JSON-RPC at http://192.168.1.100:80/api/homematic.cgi
+detect_backend: Querying JSON-RPC at https://192.168.1.100:443/api/homematic.cgi
 detect_backend: Found interfaces via JSON-RPC: (Interface.HMIP_RF, Interface.BIDCOS_RF)
 ```
 
@@ -196,8 +202,8 @@ result = await detect_backend(config=config)
 # BackendDetectionResult(
 #     backend=<Backend.CCU>,
 #     available_interfaces=(Interface.HMIP_RF, Interface.BIDCOS_RF, Interface.BIDCOS_WIRED),
-#     detected_port=2010,
-#     tls=False,
+#     detected_port=42010,
+#     tls=True,
 #     host="192.168.1.100",
 #     version="3.61.345",
 #     auth_enabled=True,

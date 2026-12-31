@@ -7,7 +7,12 @@ Public API of this module is defined by __all__.
 """
 
 import asyncio
+from collections.abc import Callable
+import os
 from pathlib import Path
+import re
+import secrets
+from typing import BinaryIO, Final
 
 from aiohomematic import i18n
 from aiohomematic.exceptions import AioHomematicException
@@ -15,8 +20,52 @@ from aiohomematic.exceptions import AioHomematicException
 __all__ = [
     "check_or_create_directory",
     "cleanup_script_for_session_recorder",
+    "create_safe_file_name",
     "delete_file",
+    "write_file_atomic",
 ]
+
+_FILE_MODE: Final = 0o600
+_MAX_FILE_NAME_LENGTH: Final = 100
+_UNSAFE_FILE_NAME_CHARACTERS: Final = re.compile(r"[^A-Za-z0-9._ -]")
+
+
+def create_safe_file_name(*, name: str) -> str:
+    """
+    Return the name reduced to characters that are safe in a file name.
+
+    Letters, digits, dot, underscore, space and hyphen are kept, everything else
+    (also path separators) becomes an underscore. The result needs a file extension.
+    """
+    return _UNSAFE_FILE_NAME_CHARACTERS.sub("_", name)[:_MAX_FILE_NAME_LENGTH] or "_"
+
+
+def write_file_atomic(*, path: Path, write_func: Callable[[BinaryIO], None]) -> None:
+    """
+    Write a file that only its owner can read, and replace an existing one.
+
+    The content goes to a new temporary file with a random name next to the target,
+    which then takes the place of the target. After a failure the temporary file is
+    removed and an existing target is unchanged.
+    """
+    temp_path = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
+    # O_NOFOLLOW and O_BINARY do not exist on every platform.
+    flags = (
+        os.O_CREAT
+        | os.O_EXCL
+        | os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    file_descriptor = os.open(temp_path, flags, _FILE_MODE)
+    try:
+        with os.fdopen(file_descriptor, "w+b") as file:
+            write_func(file)
+        temp_path.replace(path)
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
 
 
 def delete_file(directory: str, file_name: str) -> None:  # kwonly: disable

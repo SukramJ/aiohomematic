@@ -40,7 +40,7 @@ from pathlib import Path
 import re
 from ssl import SSLContext
 from typing import Any, Final, NamedTuple
-from urllib.parse import unquote
+from urllib.parse import quote, unquote, urlsplit
 
 from aiohttp import (
     ClientConnectorCertificateError,
@@ -48,6 +48,7 @@ from aiohttp import (
     ClientError,
     ClientOSError,
     ClientResponse,
+    ClientResponseError,
     ClientSession,
     ClientTimeout,
     ContentTypeError,
@@ -59,12 +60,14 @@ from aiohomematic import central as hmcu, compat, i18n
 from aiohomematic.async_support import Looper
 from aiohomematic.central.events import EventBus
 from aiohomematic.client import CircuitBreaker, CircuitBreakerConfig
-from aiohomematic.client._rpc_errors import RpcContext, map_jsonrpc_error, sanitize_error_message
+from aiohomematic.client._rpc_errors import LoginRefused, RpcContext, map_jsonrpc_error, sanitize_error_message
+from aiohomematic.client.circuit_breaker import is_critical_call
 from aiohomematic.compat import JSONDecodeError
 from aiohomematic.const import (
     ALWAYS_ENABLE_SYSVARS_BY_ID,
     DEFAULT_INCLUDE_INTERNAL_PROGRAMS,
     DEFAULT_INCLUDE_INTERNAL_SYSVARS,
+    DEFAULT_JSON_RPC_TLS_PORT,
     IGNORE_SYSVARS_BY_ID,
     ISO_8859_1,
     JSON_SESSION_AGE,
@@ -72,7 +75,9 @@ from aiohomematic.const import (
     LOGIN_INITIAL_BACKOFF_SECONDS,
     LOGIN_MAX_BACKOFF_SECONDS,
     LOGIN_MAX_FAILED_ATTEMPTS,
+    MAX_BACKUP_SIZE,
     MAX_CONCURRENT_HTTP_SESSIONS,
+    MAX_JSON_RESPONSE_SIZE,
     PATH_JSON_RPC,
     REGA_SCRIPT_PATH,
     RENAME_SYSVAR_BY_NAME,
@@ -109,6 +114,7 @@ from aiohomematic.exceptions import (
     InternalBackendException,
     NoConnectionException,
     UnsupportedException,
+    ValidationException,
     ValueChangeException,
 )
 from aiohomematic.interfaces import IncidentRecorderProtocol, SysvarValueChangeClientProtocol
@@ -121,6 +127,7 @@ from aiohomematic.support import (
     element_matches_key,
     extract_exc_args,
     get_tls_context,
+    limit_log_text,
     log_boundary_error,
     parse_sys_var,
 )
@@ -136,19 +143,40 @@ _DESCRIPTION_MARKER_PATTERN: Final = re.compile("|".join(re.escape(marker.value)
 
 # Pattern to match JSON string values (between quotes, handling escaped quotes).
 # This allows us to sanitize control characters only within string values, not in JSON structure.
-_JSON_STRING_PATTERN: Final = re.compile(r'"(?:[^"\\]|\\.)*"')
+# A string without an end is matched up to the end of the data, so that the run time stays linear.
+_JSON_STRING_PATTERN: Final = re.compile(r'"[^"\\]*+(?:\\.[^"\\]*+)*+(?:"|\\?\Z)', re.DOTALL)
 
 # Pattern to match unescaped control characters (U+0000 to U+001F, U+007F) in strings.
-# These must be escaped as \uXXXX per RFC 8259.
-_CONTROL_CHAR_PATTERN: Final = re.compile(r"[\x00-\x1f\x7f]")
+# These must be escaped as \uXXXX per RFC 8259. An escape sequence is matched as a whole and kept:
+# a control character after a backslash has no defined meaning, so the data stays invalid.
+_CONTROL_CHAR_PATTERN: Final = re.compile(r"\\.|[\x00-\x1f\x7f]", re.DOTALL)
+
+# Media types aiohttp accepts for JSON (ClientResponse.json).
+_JSON_CONTENT_TYPE_PATTERN: Final = re.compile(r"^application/(?:[\w.+-]+?\+)?json$", re.IGNORECASE)
+
+_READ_CHUNK_SIZE: Final = 64 * 1024
+
+# Placeholder of a script parameter, with the quote in front of it.
+_SCRIPT_PLACEHOLDER_PATTERN: Final = re.compile(r'(?P<quote>"?)##(?P<name>[A-Za-z_][A-Za-z0-9_]*)##')
+
+# Characters that no script parameter may contain: all control characters and the Unicode line separators.
+_SCRIPT_UNSAFE_CHAR_PATTERN: Final = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+_SCRIPT_NUMBER_PATTERN: Final = re.compile(r"-?[0-9]+")
+
+# Stands for user name, password, session id and written values in recordings and logs.
+_MASKED: Final = "********"
+
+# Name of the JSON-RPC connection in incidents, which must not contain the address of the backend.
+_INCIDENT_SOURCE: Final = "JSON-RPC"
 
 
 def _escape_rega_string(*, value: str) -> str:
     """
     Escape a string value for safe interpolation into ReGa script string literals.
 
-    Prevents ReGa script injection by escaping backslashes and double quotes,
-    which could otherwise break out of the string context in ReGa scripts.
+    Escapes backslashes and double quotes. A control character cannot be escaped,
+    _fill_script refuses it before.
 
     Args:
         value: The raw string value to escape.
@@ -183,12 +211,103 @@ def _sanitize_json_control_chars(*, data: str) -> str:
 
         def escape_control_char(char_match: re.Match[str]) -> str:
             """Convert control character to unicode escape sequence."""
+            if (found := char_match.group()).startswith("\\"):
+                return found
             return f"\\u{ord(char_match.group()):04x}"
 
         return _CONTROL_CHAR_PATTERN.sub(escape_control_char, string_value)
 
     # Replace each JSON string with a sanitized version
     return _JSON_STRING_PATTERN.sub(escape_control_chars_in_string, data)
+
+
+def _fill_script(*, script_name: str, script: str, params: Mapping[Any, Any] | None) -> str:
+    """
+    Fill the placeholders of a ReGa script in one pass.
+
+    A value is escaped for the string literal it stands in. A placeholder outside a literal takes an
+    integer only. The header lines, which the session recorder reads, get a percent-encoded form.
+
+    A value with a control character is refused: a line break ends the literal, no escape for it is
+    known, and silently dropping it would store another text than the caller asked for.
+    """
+    values = {str(name): str(value) for name, value in (params or {}).items()}
+    for name, value in values.items():
+        if unsafe := _SCRIPT_UNSAFE_CHAR_PATTERN.search(value):
+            raise ValidationException(
+                i18n.tr(
+                    key="exception.client.script.control_character",
+                    parameter=name,
+                    script=script_name,
+                    character=f"U+{ord(unsafe.group()):04X}",
+                )
+            )
+
+    def fill(line: str) -> str:  # kwonly: disable
+        """Fill the placeholders of one line."""
+        is_comment = line.lstrip().startswith("!")
+
+        def replace(match: re.Match[str]) -> str:
+            """Return the value of one placeholder."""
+            name = match.group("name")
+            if (value := values.get(name)) is None:
+                raise ValidationException(
+                    i18n.tr(key="exception.client.script.missing_parameter", parameter=name, script=script_name)
+                )
+            quote_char = match.group("quote")
+            if is_comment:
+                return f"{quote_char}{quote(value, safe=' :')}"
+            if not quote_char and not _SCRIPT_NUMBER_PATTERN.fullmatch(value):
+                raise ValidationException(
+                    i18n.tr(key="exception.client.script.not_a_number", parameter=name, script=script_name)
+                )
+            return f"{quote_char}{_escape_rega_string(value=value)}"
+
+        return _SCRIPT_PLACEHOLDER_PATTERN.sub(replace, line)
+
+    return "\n".join(fill(line) for line in script.split("\n"))
+
+
+def _loads_with_repair(*, data: str) -> Any:
+    """Parse JSON; escape raw control characters in strings only if it cannot be parsed as it is."""
+    try:
+        return compat.loads(data=data)
+    except JSONDecodeError:
+        return compat.loads(data=_sanitize_json_control_chars(data=data))
+
+
+def _describe_client_error(*, exc: ClientError) -> str:
+    """Describe a client error without the URL of the request, which can contain the session id."""
+    if isinstance(exc, ClientResponseError):
+        return f"{type(exc).__name__}, HTTP status {exc.status}"
+    if isinstance(exc, ClientConnectorError):
+        return limit_log_text(text=f"{type(exc).__name__}: {exc}")
+    return type(exc).__name__
+
+
+def _get_loggable_params(*, params: Mapping[Any, Any]) -> dict[str, Any]:
+    """Return the params for the debug log, without texts that are written and values of a paramset."""
+    result: dict[str, Any] = {}
+    for key, value in params.items():
+        if key == _JsonKey.SET:
+            result[str(key)] = [item.get(_JsonKey.NAME) if isinstance(item, Mapping) else _MASKED for item in value]
+        elif key == _JsonKey.SESSION_ID or (key == _JsonKey.VALUE and isinstance(value, str)):
+            result[str(key)] = _MASKED
+        else:
+            result[str(key)] = value
+    return result
+
+
+async def _read_body(*, response: ClientResponse, limit: int) -> bytes:
+    """Read the body of a response, at most limit bytes after decompression."""
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in response.content.iter_chunked(_READ_CHUNK_SIZE):
+        if (size := size + len(chunk)) > limit:
+            response.close()
+            raise ClientException(i18n.tr(key="exception.client.json_post.response_too_large", limit=limit))
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 # Pattern to extract character position from JSON decode error messages.
@@ -512,18 +631,16 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
         self._tls: Final = tls
         self._tls_context: Final[SSLContext | bool] = get_tls_context(verify_tls=verify_tls) if tls else False
         self._url: Final = f"{device_url}{PATH_JSON_RPC}"
-        if not tls:
-            _LOGGER.info(
-                i18n.tr(
-                    key="log.client.json_rpc.tls_disabled",
-                    url=device_url,
-                )
-            )
+        # Address after a redirect of the backend to HTTPS. _url stays the name of the connection.
+        self._https_url: str | None = None
+        self._https_redirect_reported: bool = False
         self._script_cache: Final[dict[RegaScript, str]] = {}
         # Sysvar ids already reported with a declared-type/value mismatch, to log them only once.
         self._sysvar_type_mismatches: Final[set[str]] = set()
         self._last_session_id_refresh: datetime | None = None
         self._session_id: str | None = None
+        # Session that was dropped without a logout; it is closed before the next login.
+        self._abandoned_session_id: str | None = None
         self._session_recorder: Final = session_recorder
         self._supported_methods: tuple[str, ...] | None = None
         self._http_session_semaphore: Final = Semaphore(value=MAX_CONCURRENT_HTTP_SESSIONS)
@@ -547,6 +664,7 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
             issuer=self,
             event_bus=event_bus,
             incident_recorder=incident_recorder,
+            incident_source=_INCIDENT_SOURCE,
             task_scheduler=self._looper,
         )
 
@@ -626,6 +744,11 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
         return delta.seconds < JSON_SESSION_AGE
 
     @property
+    def _request_url(self) -> str:
+        """Return the address for the next request."""
+        return self._https_url or self._url
+
+    @property
     def is_activated(self) -> bool:
         """If session exists, then it is activated."""
         return self._session_id is not None
@@ -701,7 +824,9 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
         return False
 
     def clear_session(self) -> None:
-        """Clear the current session."""
+        """Clear the current session. The next login closes it on the backend first."""
+        if self._session_id:
+            self._abandoned_session_id = self._session_id
         self._session_id = None
 
     async def create_backup_start(self) -> bool:
@@ -839,17 +964,18 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
 
         # Build download URL - CCU creates and serves backup via cp_security.cgi
         # Session ID must be wrapped in @ symbols: sid=@SESSION_ID@
-        download_url = f"{self._url.replace(PATH_JSON_RPC, '')}/config/cp_security.cgi?sid=@{self._session_id}@&action=create_backup"
+        download_url = f"{self._request_url.replace(PATH_JSON_RPC, '')}/config/cp_security.cgi?sid=@{self._session_id}@&action=create_backup"
 
         try:
-            _LOGGER.debug("DOWNLOAD_BACKUP: Downloading backup from %s", download_url)
+            _LOGGER.debug("DOWNLOAD_BACKUP: Downloading backup from %s", download_url.partition("?")[0])
             async with self._client_session.get(
                 url=download_url,
                 timeout=ClientTimeout(total=300),  # 5 minutes timeout for large backups
                 ssl=self._tls_context,
+                allow_redirects=False,
             ) as response:
                 if response.status == 200:
-                    content = await response.read()
+                    content = await _read_body(response=response, limit=MAX_BACKUP_SIZE)
                     _LOGGER.debug("DOWNLOAD_BACKUP: Downloaded %d bytes", len(content))
                     return content
                 _LOGGER.error(
@@ -862,7 +988,14 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
             _LOGGER.error(
                 i18n.tr(
                     key="log.client.json_rpc.download_backup.error",
-                    reason=extract_exc_args(exc=cerr),
+                    reason=_describe_client_error(exc=cerr),
+                )
+            )
+        except ClientException as cexc:
+            _LOGGER.error(
+                i18n.tr(
+                    key="log.client.json_rpc.download_backup.error",
+                    reason=extract_exc_args(exc=cexc),
                 )
             )
 
@@ -893,7 +1026,7 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
             return False
 
         # CCU downloads firmware via /config/cp_maintenance.cgi with POST
-        upload_url = f"{self._url.replace(PATH_JSON_RPC, '')}/config/cp_maintenance.cgi"
+        upload_url = f"{self._request_url.replace(PATH_JSON_RPC, '')}/config/cp_maintenance.cgi"
 
         try:
             _LOGGER.debug("DOWNLOAD_FIRMWARE: Downloading firmware from %s", firmware_url)
@@ -915,6 +1048,7 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
                 data=params,
                 timeout=ClientTimeout(total=600),  # 10 minutes timeout for large firmware
                 ssl=self._tls_context,
+                allow_redirects=False,
             ) as response:
                 if response.status == 200:
                     _LOGGER.debug("DOWNLOAD_FIRMWARE: Firmware download initiated")
@@ -929,7 +1063,7 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
             _LOGGER.error(
                 i18n.tr(
                     key="log.client.json_rpc.download_firmware.error",
-                    reason=extract_exc_args(exc=cerr),
+                    reason=_describe_client_error(exc=cerr),
                 )
             )
 
@@ -1543,11 +1677,9 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
         Returns True if login succeeds, False otherwise.
         """
         try:
-            session_id = await self._do_login()
+            return await self._login_or_renew()
         except BaseHomematicException:
             return False
-        else:
-            return session_id is not None
 
     async def is_value_change_supported(self) -> bool:
         """
@@ -1757,7 +1889,7 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
                 _LOGGER.error(
                     i18n.tr(
                         key="log.client.json_rpc.set_system_variable.value_contains_html",
-                        value=value,
+                        name=legacy_name,
                     )
                 )
             response = await self._post_script(script_name=RegaScript.SET_SYSTEM_VARIABLE, extra_params=params)
@@ -1941,12 +2073,16 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
             _JsonKey.PASSWORD: self._password,
         }
         method = _JsonRpcMethod.SESSION_LOGIN
-        response = await self._do_post(
-            session_id=False,
-            method=method,
-            extra_params=params,
-            use_default_params=False,
-        )
+        try:
+            response = await self._do_post(
+                session_id=False,
+                method=method,
+                extra_params=params,
+                use_default_params=False,
+            )
+        except AuthFailure, LoginRefused:
+            self._register_failed_login()
+            raise
 
         if result := response[_JsonKey.RESULT]:
             session_id = result
@@ -1955,23 +2091,9 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
             self._current_backoff = LOGIN_INITIAL_BACKOFF_SECONDS
             self._last_failed_login = None
         else:
-            # Track failed login attempt
-            self._failed_login_attempts += 1
-            self._last_failed_login = datetime.now()
-            # Apply exponential backoff up to max
-            self._current_backoff = min(
-                self._current_backoff * LOGIN_BACKOFF_MULTIPLIER,
-                LOGIN_MAX_BACKOFF_SECONDS,
-            )
-            if self._failed_login_attempts >= LOGIN_MAX_FAILED_ATTEMPTS:
-                _LOGGER.error(
-                    i18n.tr(
-                        key="log.client.json_rpc.do_login.max_attempts_reached",
-                        max_attempts=LOGIN_MAX_FAILED_ATTEMPTS,
-                    )
-                )
+            self._register_failed_login()
 
-        _LOGGER.debug("DO_LOGIN: method: %s [%s]", method, session_id)
+        _LOGGER.debug("DO_LOGIN: method: %s [%s]", method, "session opened" if session_id else "no session")
 
         return session_id
 
@@ -1989,9 +2111,10 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
                 method=method,
                 extra_params=params,
             )
-            _LOGGER.debug("DO_LOGOUT: method: %s [%s]", method, session_id)
+            _LOGGER.debug("DO_LOGOUT: method: %s", method)
         finally:
-            self.clear_session()
+            self._session_id = None
+            self._abandoned_session_id = None
 
     async def _do_post(  # noqa: C901 - JSON-RPC boundary translates 6 distinct exception types (homematic, cert, connector, OS, generic) with bespoke logging and circuit-breaker handling per type
         self,
@@ -2010,8 +2133,9 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
         if self._supported_methods and method not in self._supported_methods:
             raise UnsupportedException(i18n.tr(key="exception.client.json_post.method_unsupported", method=method))
 
-        # Check circuit breaker state (allow session management methods through)
-        if method not in _CIRCUIT_BREAKER_BYPASS_METHODS and not self._circuit_breaker.is_available:
+        # Check circuit breaker state (allow session management methods and critical commands through)
+        is_critical = is_critical_call()
+        if method not in _CIRCUIT_BREAKER_BYPASS_METHODS and not self._circuit_breaker.is_available and not is_critical:
             self._circuit_breaker.record_rejection()
             raise CircuitBreakerOpenException(i18n.tr(key="exception.client.json_rpc.circuit_open", url=self._url))
 
@@ -2027,21 +2151,30 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
 
             post_call = partial(
                 self._client_session.post,
-                url=self._url,
                 data=payload,
                 headers=headers,
                 timeout=ClientTimeout(total=TIMEOUT),
                 ssl=self._tls_context,
+                allow_redirects=False,
             )
             # Limit all JSON-RPC requests to prevent CCU session overload
             async with self._http_session_semaphore:
-                response = await self._send_post(
-                    post_call=post_call,
+                send = partial(
+                    self._send_post,
                     method=method,
                     retry_on_disconnect=read_only_script or method in _RETRY_ON_DISCONNECT_METHODS,
                 )
+                url = self._request_url
+                response = await send(post_call=partial(post_call, url=url))
+                if response is not None and self._switch_to_https(source=url, response=response):
+                    response.release()
+                    response = await send(post_call=partial(post_call, url=self._request_url))
                 if response is None:
                     raise ClientException(i18n.tr(key="exception.client.json_post.no_response"))
+
+            if 300 <= response.status < 400:
+                response.release()
+                raise ClientException(i18n.tr(key="exception.client.json_post.redirect", status=response.status))
 
             if response.status == 200:
                 json_response = await asyncio.shield(self._get_json_reponse(response=response))
@@ -2073,7 +2206,7 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
                     raise exc
 
                 self._connection_state.remove_issue(issuer=self, iid=self._url)
-                self._circuit_breaker.record_success()
+                self._circuit_breaker.record_success(probe=is_critical)
                 return json_response
 
             message = i18n.tr(key="exception.client.json_post.http_status", status=response.status)
@@ -2137,6 +2270,8 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
             ) from cccerr
         except ClientConnectorError as cceerr:
             self._mark_session_unverified()
+            # Start at the configured address again, in case HTTPS was switched off in the backend.
+            self._https_url = None
             self._circuit_breaker.record_failure()
             message = f"ClientConnectorError[{cceerr}]"
             # Log ERROR only on first occurrence, DEBUG for subsequent failures
@@ -2175,7 +2310,11 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
             )
             raise NoConnectionException(err) from err
         except (TypeError, Exception) as exc:
-            self.clear_session()
+            if method in _CIRCUIT_BREAKER_BYPASS_METHODS:
+                self.clear_session()
+            else:
+                # The answer says nothing about the session: keep it, so that it can be logged out.
+                self._mark_session_unverified()
             log_boundary_error(
                 logger=_LOGGER,
                 boundary="json-rpc",
@@ -2204,7 +2343,7 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
             )
             if response[_JsonKey.RESULT] is True:
                 self._last_session_id_refresh = datetime.now()
-                _LOGGER.debug("DO_RENEW_LOGIN: method: %s [%s]", method, session_id)
+                _LOGGER.debug("DO_RENEW_LOGIN: method: %s", method)
                 return session_id
         except AuthFailure:
             # Session is invalid (e.g., after CCU restart)
@@ -2252,16 +2391,19 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
 
     async def _get_json_reponse(self, *, response: ClientResponse) -> dict[str, Any] | Any:
         """Return the json object from response."""
-        try:
-            return await response.json(encoding=UTF_8)
-        except ValueError as verr:
-            _LOGGER.debug(
-                "DO_POST: ValueError [%s] Unable to parse JSON. Trying around",
-                extract_exc_args(exc=verr),
+        body = await _read_body(response=response, limit=MAX_JSON_RESPONSE_SIZE)
+        if not _JSON_CONTENT_TYPE_PATTERN.match(response.content_type):
+            raise ContentTypeError(
+                response.request_info,
+                response.history,
+                status=response.status,
+                message=f"Attempt to decode JSON with unexpected mimetype: {response.content_type}",
+                headers=response.headers,
             )
-            # Workaround for bug in CCU: device names may contain unescaped control characters
-            raw_data = (await response.read()).decode(encoding=UTF_8)
-            return compat.loads(data=_sanitize_json_control_chars(data=raw_data))
+        if not (data := body.strip()):
+            return None
+        # Workaround for bug in CCU: device names may contain unescaped control characters
+        return _loads_with_repair(data=data.decode(encoding=UTF_8))
 
     async def _get_program_details(self) -> _ProgramDetails:
         """Get all program descriptions and the ids of editor copies from the backend via script."""
@@ -2316,8 +2458,7 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
                 # or an already-parsed dict. Support both.
                 if isinstance(json_result, str):
                     try:
-                        # Sanitize control characters before parsing (defense in depth)
-                        json_result = compat.loads(data=_sanitize_json_control_chars(data=json_result))
+                        json_result = _loads_with_repair(data=json_result)
                     except JSONDecodeError:
                         # Fall back to plain string handling; return last 10 chars
                         serial_exc = str(json_result)
@@ -2399,12 +2540,26 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
             if self.is_activated and self._has_session_recently_refreshed:
                 return True
             if not self.is_activated:
+                await self._logout_abandoned_session()
                 self._session_id = await self._do_login()
                 self._last_session_id_refresh = datetime.now()
                 return self._session_id is not None
             if self._session_id:
                 self._session_id = await self._do_renew_login(session_id=self._session_id)
             return self._session_id is not None
+
+    async def _logout_abandoned_session(self) -> None:
+        """Close a session that was dropped without a logout, as far as the backend still knows it."""
+        if not (session_id := self._abandoned_session_id):
+            return
+        try:
+            await self._do_logout(session_id=session_id)
+        except NoConnectionException:
+            # The login would fail the same way: do not wait for a second timeout, try again later.
+            self._abandoned_session_id = session_id
+            raise
+        except BaseHomematicException:
+            _LOGGER.debug("LOGOUT_ABANDONED_SESSION: logout failed")
 
     def _mark_session_unverified(self) -> None:
         """
@@ -2447,7 +2602,7 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
         )
 
         if extra_params:
-            _LOGGER.debug("POST method: %s [%s]", method, extra_params)
+            _LOGGER.debug("POST method: %s [%s]", method, _get_loggable_params(params=extra_params))
         else:
             _LOGGER.debug("POST method: %s", method)
 
@@ -2467,6 +2622,7 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
         # Load and validate script first to avoid any network when script is missing
         if (script := await self._get_script(script_name=script_name)) is None:
             raise ClientException(i18n.tr(key="exception.client.script.missing", script=script_name))
+        script = _fill_script(script_name=script_name, script=script, params=extra_params)
 
         # Prepare session only after we know we have a script to run
         if keep_session:
@@ -2481,10 +2637,6 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
         if self._supported_methods is None:
             await self._check_supported_methods()
 
-        if extra_params:
-            for variable, value in extra_params.items():
-                script = script.replace(f"##{variable}##", _escape_rega_string(value=str(value)))
-
         method = _JsonRpcMethod.REGA_RUN_SCRIPT
         response = await self._do_post(
             session_id=session_id,
@@ -2497,13 +2649,15 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
 
         try:
             if not response[_JsonKey.ERROR] and (resp := response[_JsonKey.RESULT]) and isinstance(resp, str):
-                # Sanitize control characters before parsing (same workaround as in _get_json_reponse)
                 # ReGa scripts may return JSON with unescaped control characters in device names/values
-                sanitized = _sanitize_json_control_chars(data=resp)
+                # (same workaround as in _get_json_reponse)
                 try:
-                    response[_JsonKey.RESULT] = compat.loads(data=sanitized)
+                    response[_JsonKey.RESULT] = _loads_with_repair(data=resp)
                 except JSONDecodeError as jderr:
-                    _log_json_parse_error_context(data=sanitized, script_name=script_name, error=jderr)
+                    # The position in the error refers to the repaired data
+                    _log_json_parse_error_context(
+                        data=_sanitize_json_control_chars(data=resp), script_name=script_name, error=jderr
+                    )
                     raise
         finally:
             if not keep_session:
@@ -2537,21 +2691,30 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
                 "id": 0,
             }
         )
+        post_call = partial(
+            self._client_session.post,
+            data=payload,
+            headers={"Content-Type": "application/json", "Content-Length": str(len(payload))},
+            timeout=ClientTimeout(total=http_timeout),
+            ssl=self._tls_context,
+            allow_redirects=False,
+        )
         try:
-            async with self._client_session.post(
-                url=self._url,
-                data=payload,
-                headers={"Content-Type": "application/json", "Content-Length": str(len(payload))},
-                timeout=ClientTimeout(total=http_timeout),
-                ssl=self._tls_context,
-            ) as response:
+            url = self._request_url
+            response = await post_call(url=url)
+            if self._switch_to_https(source=url, response=response):
+                response.release()
+                response = await post_call(url=self._request_url)
+            async with response:
+                if 300 <= response.status < 400:
+                    raise ClientException(i18n.tr(key="exception.client.json_post.redirect", status=response.status))
                 if response.status != 200:
                     raise ClientException(i18n.tr(key="exception.client.json_post.http_status", status=response.status))
                 json_response = await self._get_json_reponse(response=response)
         except (ClientError, OSError) as err:  # a timeout is an OSError
             self._mark_session_unverified()
             raise NoConnectionException(err) from err
-        except compat.JSONDecodeError as err:
+        except (compat.JSONDecodeError, ValueError) as err:
             raise ClientException(
                 i18n.tr(key="exception.client.json_rpc.value_change.malformed", method=method)
             ) from err
@@ -2562,7 +2725,7 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
         if error := json_response[_JsonKey.ERROR]:
             if not isinstance(error, dict) or not isinstance(code := error.get("code", 0), int):
                 raise ClientException(i18n.tr(key="exception.client.json_rpc.value_change.malformed", method=method))
-            message = str(error.get(_JsonKey.MESSAGE, ""))
+            message = limit_log_text(text=str(error.get(_JsonKey.MESSAGE, "")))
             if code not in (404, 406, 409):
                 # anything else may be a dead session: renew before the next request
                 self._mark_session_unverified()
@@ -2600,7 +2763,7 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
         # Sanitize error message to remove sensitive information
         sanitized_message = sanitize_error_message(message=error_message)
 
-        interface_id = self._url
+        interface_id = _INCIDENT_SOURCE
 
         # Use WARNING for expected errors to reduce log noise
         severity = IncidentSeverity.WARNING if is_expected else IncidentSeverity.ERROR
@@ -2643,13 +2806,22 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
         response: dict[str, Any] | None = None,
         exc: Exception | None = None,
     ) -> bool:
-        """Record the session."""
+        """
+        Record the session.
+
+        The session id is replaced by the same constant in the answer of the login and in the params
+        of all calls. A player that answers the login from a recording hands out the recorded id, so
+        the following calls find their entries, in recordings with the constant and in older ones.
+        """
         params = dict(params)
-        if method == _JsonRpcMethod.SESSION_LOGIN and isinstance(params, dict):
-            if params.get(_JsonKey.USERNAME):
-                params[_JsonKey.USERNAME] = "********"
-            if params.get(_JsonKey.PASSWORD):
-                params[_JsonKey.PASSWORD] = "********"
+        if method == _JsonRpcMethod.SESSION_LOGIN:
+            for key in (_JsonKey.USERNAME, _JsonKey.PASSWORD):
+                if params.get(key):
+                    params[key] = _MASKED
+            if isinstance(response, dict) and response.get(_JsonKey.RESULT):
+                response = {**response, _JsonKey.RESULT: _MASKED}
+        if params.get(_JsonKey.SESSION_ID):
+            params[_JsonKey.SESSION_ID] = _MASKED
 
         if script := params.get(_JsonKey.SCRIPT):
             params[_JsonKey.SCRIPT] = cleanup_script_for_session_recorder(script=script)
@@ -2660,6 +2832,23 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
             )
             return True
         return False
+
+    def _register_failed_login(self) -> None:
+        """Count a login the backend refused; the next one waits longer."""
+        self._failed_login_attempts += 1
+        self._last_failed_login = datetime.now()
+        # Apply exponential backoff up to max
+        self._current_backoff = min(
+            self._current_backoff * LOGIN_BACKOFF_MULTIPLIER,
+            LOGIN_MAX_BACKOFF_SECONDS,
+        )
+        if self._failed_login_attempts >= LOGIN_MAX_FAILED_ATTEMPTS:
+            _LOGGER.error(
+                i18n.tr(
+                    key="log.client.json_rpc.do_login.max_attempts_reached",
+                    max_attempts=LOGIN_MAX_FAILED_ATTEMPTS,
+                )
+            )
 
     async def _send_post(
         self,
@@ -2684,6 +2873,49 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
                 raise
             _LOGGER.debug("POST: %s lost the connection (%s), sending it once more", method, err)
         return await asyncio.shield(post_call())
+
+    def _switch_to_https(self, *, source: str, response: ClientResponse) -> bool:
+        """
+        Use HTTPS from now on if the backend redirects to it, and return if it does.
+
+        The certificate is not checked then, because TLS is off in the configuration.
+        """
+        if (https_url := _get_https_redirect(source=source, response=response)) is None:
+            return False
+        self._https_url = https_url
+        if not self._https_redirect_reported:
+            self._https_redirect_reported = True
+            _LOGGER.warning(i18n.tr(key="log.client.json_rpc.https_redirect", url=self._url))
+        return True
+
+
+def _get_https_redirect(*, source: str, response: ClientResponse) -> str | None:
+    """
+    Return the target of a redirect that only changes the scheme from HTTP to HTTPS.
+
+    The CCU sends it if its HTTPS redirect is switched on. The method and the body are kept with the
+    status 307 and 308 only. The target must have the same host and the same path.
+    """
+    if response.status not in (307, 308) or not (location := response.headers.get("Location")):
+        return None
+    source_url = urlsplit(source)
+    try:
+        target = urlsplit(location)
+        port = target.port or DEFAULT_JSON_RPC_TLS_PORT
+    except ValueError:
+        return None
+    if (
+        source_url.scheme != "http"
+        or target.scheme != "https"
+        or not (host := target.hostname)
+        or host != source_url.hostname
+        or target.path != source_url.path
+        or target.username is not None
+        or target.password is not None
+        or target.query
+    ):
+        return None
+    return f"https://{f'[{host}]' if ':' in host else host}:{port}{source_url.path}"
 
 
 def _convert_value_changes(*, result: Any) -> SysvarValueChanges:

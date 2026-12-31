@@ -40,6 +40,7 @@ from aiohomematic.metrics._protocols import DeviceProviderForMetricsProtocol, Hu
 
 if TYPE_CHECKING:
     from aiohomematic.central.coordinators import (
+        CacheCoordinator,
         ClientCoordinator,
         DeviceCoordinator,
         EventCoordinator,
@@ -745,6 +746,11 @@ class RpcServerCentralProtocol(Protocol):
 
     Implemented by CentralUnit.
     """
+
+    @property
+    @abstractmethod
+    def cache_coordinator(self) -> CacheCoordinator:
+        """Return the cache coordinator."""
 
     @property
     @abstractmethod

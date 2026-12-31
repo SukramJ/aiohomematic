@@ -43,6 +43,10 @@ class CustomDpSwitch(StateChangeTimerMixin, GroupStateMixin, CustomDataPoint):
         """Check if the state changes due to kwargs."""
         if self.is_state_change_for_on_off(**kwargs):
             return True
+        if (target := self.get_on_off_target(**kwargs)) is not None and self._dp_state.has_diverging_command(
+            value=target
+        ):
+            return True
         return super().is_state_change(**kwargs)
 
     @bind_collector

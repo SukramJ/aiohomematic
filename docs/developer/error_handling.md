@@ -203,6 +203,10 @@ Default timeouts are defined in `CentralConfig`:
 | `ping_timeout`           | 10s     | Connectivity check timeout        |
 | `callback_warn_interval` | 180s    | Time before missing event warning |
 
+`rpc_timeout` applies to a single socket operation of an XML-RPC call. The complete answer may take three times as long
+(180s by default). Answers are limited to 64 MiB (XML-RPC), 32 MiB (JSON-RPC) and 1 GiB (backup download); a larger one
+raises a `ClientException`, for a backup it is logged and no data is returned.
+
 ### Recovery Timeouts
 
 | Setting                       | Default | Purpose                 |

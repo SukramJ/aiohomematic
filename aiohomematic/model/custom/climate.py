@@ -157,6 +157,8 @@ class BaseCustomDpClimate(CustomDataPoint, ClimateDataPointProtocol):
 
     __slots__ = (
         "_cached_capabilities",
+        "_commanded_mode",
+        "_commanded_profile",
         "_old_manu_setpoint",
         "_peer_level_dp",
         "_peer_state_dp",
@@ -197,6 +199,9 @@ class BaseCustomDpClimate(CustomDataPoint, ClimateDataPointProtocol):
         device_config: DeviceConfig,
     ) -> None:
         """Initialize base climate data_point."""
+        # The mode and the profile commanded last. The device reports them under other parameters.
+        self._commanded_mode: ClimateMode | None = None
+        self._commanded_profile: ClimateProfile | None = None
         self._peer_level_dp: DpFloat | None = None
         self._peer_state_dp: DpBinarySensor | None = None
         self._peer_unsubscribe_callbacks: list[UnsubscribeCallback] = []
@@ -309,14 +314,23 @@ class BaseCustomDpClimate(CustomDataPoint, ClimateDataPointProtocol):
 
     @override
     def is_state_change(self, **kwargs: Unpack[StateChangeArgs]) -> bool:
-        """Check if the state changes due to kwargs."""
+        """
+        Check if the state changes due to kwargs.
+
+        A mode or profile other than the one commanded last is always a change: the reported one
+        can still be the one before that command.
+        """
         if (
             temperature := kwargs.get(_StateChangeArg.TEMPERATURE)
         ) is not None and temperature != self.target_temperature:
             return True
-        if (mode := kwargs.get(_StateChangeArg.MODE)) is not None and mode != self.mode:
+        if (mode := kwargs.get(_StateChangeArg.MODE)) is not None and (
+            mode != self.mode or (self._commanded_mode is not None and mode != self._commanded_mode)
+        ):
             return True
-        if (profile := kwargs.get(_StateChangeArg.PROFILE)) is not None and profile != self.profile:
+        if (profile := kwargs.get(_StateChangeArg.PROFILE)) is not None and (
+            profile != self.profile or (self._commanded_profile is not None and profile != self._commanded_profile)
+        ):
             return True
         return super().is_state_change(**kwargs)
 
@@ -599,6 +613,7 @@ class CustomDpRfThermostat(BaseCustomDpClimate):
         """Set new mode."""
         if not self.is_state_change(mode=mode):
             return
+        self._commanded_mode = mode
         if mode == ClimateMode.AUTO:
             await self._dp_auto_mode.send_value(value=True, collector=collector, retry=True)
         elif mode == ClimateMode.HEAT:
@@ -616,6 +631,7 @@ class CustomDpRfThermostat(BaseCustomDpClimate):
         """Set new profile."""
         if not self.is_state_change(profile=profile):
             return
+        self._commanded_profile = profile
         if profile == ClimateProfile.BOOST:
             await self._dp_boost_mode.send_value(value=True, collector=collector, retry=True)
         elif profile == ClimateProfile.COMFORT:
@@ -850,6 +866,7 @@ class CustomDpIpThermostat(BaseCustomDpClimate):
         """Set new target mode."""
         if not self.is_state_change(mode=mode):
             return
+        self._commanded_mode = mode
         # if switching mode then disable boost_mode
         if self._dp_boost_mode.value:
             await self.set_profile(profile=ClimateProfile.NONE, collector=collector)
@@ -868,6 +885,7 @@ class CustomDpIpThermostat(BaseCustomDpClimate):
         """Set new control mode."""
         if not self.is_state_change(profile=profile):
             return
+        self._commanded_profile = profile
         if profile == ClimateProfile.BOOST:
             await self._dp_boost_mode.send_value(value=True, collector=collector)
         elif profile == ClimateProfile.NONE:

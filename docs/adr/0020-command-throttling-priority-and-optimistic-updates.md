@@ -120,8 +120,11 @@ Channel group addresses are determined by `CustomDataPoint.get_channel_group_add
 - `_purge_commands()` iterates the priority queue and matches `cmd.device_address in purge_addresses`
 - Matching commands have their futures rejected with `CommandSupersededError`
 - The caller (`InterfaceClient.set_value`) catches `CommandSupersededError` and returns silently (empty result set) -- no error propagated to the user
+- Every other failure (refused, unanswered, invalid value) is raised to the caller of `set_value` and `put_paramset`
 - After purging, the queue is rebuilt via `heapq.heapify()`
-- Commands already being processed by the background worker (popped from queue, waiting on throttle delay) cannot be purged -- they are "in flight"
+- Commands stay in the queue during the throttle delay, so they can be purged until permission is granted; a command already handed to the backend is "in flight" and cannot be purged
+
+**Order:** Commands to the same channel address are granted in the order they were enqueued, also when one of them was downgraded during a burst. A newer command ends the repetition of an older one for an overlapping parameter of the same channel.
 
 **Design Constraint -- `CommandPriority.CRITICAL = 0` is falsy:**
 

@@ -92,9 +92,13 @@ sequenceDiagram
 
   CC->>CC: _init_clients()
   loop For each client
+    CC->>CX: release_callback_url()
+    CX->>CCU: init(callback_url)
+  end
+  loop For each client
     CC->>CX: init_proxy()
     CX->>SM: transition_to(CONNECTING)
-    CX->>CCU: init(interface_id, callback_url)
+    CX->>CCU: init(callback_url, callback_id)
     CCU-->>CX: ok
     CX->>SM: transition_to(CONNECTED)
     CX-->>CC: proxy initialized
@@ -110,6 +114,8 @@ sequenceDiagram
 ### Notes
 
 - Central starts the local XML-RPC callback server before registering with the backend so the CCU can immediately deliver events.
+- The backend gets a callback id, `<central name>-<interface>-<random suffix>`, and sends it back with every callback. The suffix belongs to the central and is kept in the storage (`CallbackIdStore`). The callback server translates the id; everything behind it works with the interface id `<central name>-<interface>`. A callback with the plain interface id is ignored.
+- Before the first registration the callback URL is released once for every interface, because rfd and hs485d keep the id of the first registration of a URL.
 - ClientCoordinator orchestrates client lifecycle: creation, cache loading, initialization, and hub setup.
 - Each client uses a ClientStateMachine to enforce valid state transitions (CREATED → INITIALIZING → INITIALIZED → CONNECTING → CONNECTED).
 - Handlers are initialized during client creation, providing specialized operations (device ops, firmware, metadata, etc.).

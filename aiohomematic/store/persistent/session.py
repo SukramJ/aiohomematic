@@ -19,15 +19,21 @@ import asyncio
 from collections import defaultdict
 from datetime import UTC, datetime
 import logging
-import secrets
-from typing import TYPE_CHECKING, Any, Final, Self, cast
+from typing import TYPE_CHECKING, Any, Final, Self
 
 from slugify import slugify
 
-from aiohomematic import compat, i18n
-from aiohomematic.const import FILE_NAME_TS_PATTERN, FILE_SESSION_RECORDER, SUB_DIRECTORY_SESSION, RPCType
+from aiohomematic import i18n
+from aiohomematic.const import (
+    FILE_NAME_TS_PATTERN,
+    FILE_SESSION_RECORDER,
+    RPC_METHODS_WITH_CALLBACK_ID,
+    SUB_DIRECTORY_SESSION,
+    RPCType,
+)
 from aiohomematic.property_decorators import DelegatedProperty
 from aiohomematic.store.serialization import cleanup_params_for_session, freeze_params, unfreeze_params
+from aiohomematic.store.session_anonymizer import anonymize_session
 from aiohomematic.support import extract_exc_args
 
 if TYPE_CHECKING:
@@ -40,6 +46,9 @@ if TYPE_CHECKING:
     from aiohomematic.store import StorageFactoryProtocol
 
 _LOGGER: Final = logging.getLogger(__name__)
+
+# A recording ends after this time at the latest.
+_MAX_ON_TIME: Final = 600
 
 
 def _now() -> int:
@@ -85,6 +94,7 @@ class SessionRecorder:
         "_config_provider",
         "_device_provider",
         "_is_recording",
+        "_recording_no",
         "_refresh_on_get",
         "_storage_factory",
         "_store",
@@ -123,6 +133,8 @@ class SessionRecorder:
             raise ValueError(i18n.tr(key="exception.store.session_recorder.ttl_positive"))
         self._ttl: Final = float(ttl_seconds)
         self._is_recording: bool = False
+        # Counts the recordings, so that the timer of an ended one does not end the next.
+        self._recording_no: int = 0
         self._refresh_on_get: Final = refresh_on_get
         # Nested defaultdicts auto-create intermediate buckets on write.
         # Structure: rpc_type -> method -> frozen_params -> ts(ms) -> response
@@ -151,22 +163,30 @@ class SessionRecorder:
     async def activate(
         self, *, on_time: int = 0, auto_save: bool, randomize_output: bool, use_ts_in_file_name: bool
     ) -> bool:
-        """Activate the session recorder. Disable after on_time(seconds)."""
+        """
+        Activate the session recorder. Disable after on_time(seconds).
+
+        Without an on_time the recording runs until deactivate() is called. In every case it
+        ends after 600 seconds at the latest.
+        """
         if self._is_recording:
             _LOGGER.info(i18n.tr(key="log.store.session_recorder.activate.already_running"))
             return False
         self._store.clear()
         self._active = True
-        if on_time > 0:
-            self._task_scheduler.create_task(
-                target=self._deactivate_after_delay(
-                    delay=on_time,
-                    auto_save=auto_save,
-                    randomize_output=randomize_output,
-                    use_ts_in_file_name=use_ts_in_file_name,
-                ),
-                name=f"session_recorder_{self._central_info.name}",
-            )
+        self._recording_no += 1
+        # Without an on_time the recording can still be ended by deactivate().
+        self._is_recording = on_time > 0
+        self._task_scheduler.create_task(
+            target=self._deactivate_after_delay(
+                delay=min(on_time, _MAX_ON_TIME) if on_time > 0 else _MAX_ON_TIME,
+                auto_save=auto_save,
+                randomize_output=randomize_output,
+                use_ts_in_file_name=use_ts_in_file_name,
+                recording_no=self._recording_no,
+            ),
+            name=f"session_recorder_{self._central_info.name}",
+        )
         return True
 
     def add_json_rpc_session(
@@ -194,7 +214,9 @@ class SessionRecorder:
     def add_xml_rpc_session(
         self, *, method: str, params: tuple[Any, ...], response: Any | None = None, session_exc: Exception | None = None
     ) -> None:
-        """Add rpc session to content."""
+        """Add rpc session to content, except calls that carry the id of the registration."""
+        if method in RPC_METHODS_WITH_CALLBACK_ID:
+            return
         try:
             if session_exc:
                 self.set(
@@ -226,18 +248,21 @@ class SessionRecorder:
             _LOGGER.info(i18n.tr(key="log.store.session_recorder.deactivate.already_running"))
             return False
         if delay > 0:
+            self._is_recording = True
             self._task_scheduler.create_task(
                 target=self._deactivate_after_delay(
                     delay=delay,
                     auto_save=auto_save,
                     randomize_output=randomize_output,
                     use_ts_in_file_name=use_ts_in_file_name,
+                    recording_no=self._recording_no,
                 ),
                 name=f"session_recorder_{self._central_info.name}",
             )
         else:
             self._active = False
             self._is_recording = False
+            self._recording_no += 1
         return True
 
     def delete(self, *, rpc_type: str, method: str, params: Any) -> bool:
@@ -395,7 +420,8 @@ class SessionRecorder:
         Save the session data to storage.
 
         Args:
-            randomize_output: Whether to randomize device addresses in output.
+            randomize_output: Whether to replace addresses, names, serials and hosts in the output
+                (see aiohomematic.store.session_anonymizer).
             use_ts_in_file_name: Whether to include timestamp in the filename.
 
         """
@@ -407,7 +433,7 @@ class SessionRecorder:
         key = self._build_storage_key(ts=ts)
 
         # Prepare data for storage
-        data = self._prepare_save_data(randomize_output=randomize_output)
+        data = await self._prepare_save_data(randomize_output=randomize_output)
 
         # Create storage and save
         storage = self._storage_factory.create_storage(
@@ -453,16 +479,28 @@ class SessionRecorder:
         return key
 
     async def _deactivate_after_delay(
-        self, *, delay: int, auto_save: bool, randomize_output: bool, use_ts_in_file_name: bool
+        self,
+        *,
+        delay: int,
+        auto_save: bool,
+        randomize_output: bool,
+        use_ts_in_file_name: bool,
+        recording_no: int,
     ) -> None:
-        """Change the state of the session recorder after a delay."""
-        self._is_recording = True
+        """End the given recording after a delay, unless it has been ended before."""
         await asyncio.sleep(delay)
+        if recording_no != self._recording_no:
+            return
+        self._recording_no += 1
+        ended_recording_no = self._recording_no
         self._active = False
         self._is_recording = False
         if auto_save:
             await self.save(randomize_output=randomize_output, use_ts_in_file_name=use_ts_in_file_name)
-        _LOGGER.debug("Deactivated session recorder after %s seconds", {delay})
+            # Saving takes a while. Leave the store alone if a new recording has begun meanwhile.
+            if ended_recording_no == self._recording_no:
+                self._store.clear()
+        _LOGGER.debug("Deactivated session recorder after %s seconds", delay)
 
     def _is_expired(self, *, ts: int, now: int | None = None) -> bool:
         """Check whether an entry has expired given epoch seconds."""
@@ -471,28 +509,23 @@ class SessionRecorder:
         now = now if now is not None else _now()
         return (now - ts) > self._ttl
 
-    def _prepare_save_data(self, *, randomize_output: bool) -> dict[str, Any]:
-        """Prepare the data for saving, optionally randomizing device addresses."""
-        data: dict[str, Any] = dict(self._store)
-
+    async def _prepare_save_data(self, *, randomize_output: bool) -> dict[str, Any]:
+        """Prepare the data for saving, optionally anonymized."""
         if not randomize_output:
-            return data
+            return dict(self._store)
 
-        # Collect all device addresses for randomization
-        if not (device_addresses := [device.address for device in self._device_provider.devices]):
-            return data
-
-        # Create randomized address mapping
-        randomized = device_addresses.copy()
-        secrets.SystemRandom().shuffle(randomized)
-        address_map = dict(zip(device_addresses, randomized, strict=True))
-
-        # Replace addresses in the serialized data
-        json_str = compat.dumps(obj=data).decode("utf-8")
-        for original, replacement in address_map.items():
-            json_str = json_str.replace(original, replacement)
-
-        return cast(dict[str, Any], compat.loads(data=json_str))
+        # A copy of the levels a running recording changes. The anonymizer takes a while, so it
+        # works on it in a thread. The answers themselves are not changed.
+        data = {
+            rpc_type: {
+                method: {params: dict(bucket_by_ts) for params, bucket_by_ts in bucket_by_parameter.items()}
+                for method, bucket_by_parameter in bucket_by_method.items()
+            }
+            for rpc_type, bucket_by_method in self._store.items()
+        }
+        return await asyncio.to_thread(
+            anonymize_session, data=data, known_addresses=tuple(d.address for d in self._device_provider.devices)
+        )
 
     def _purge_expired_at(
         self,

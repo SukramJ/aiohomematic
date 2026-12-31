@@ -10,7 +10,7 @@ Public API of this module is defined by __all__.
 """
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import errno
 import logging
 from typing import Final
@@ -45,6 +45,13 @@ _LOGGER: Final = logging.getLogger(__name__)
 # XML-RPC method names
 _XML_METHOD_GET_VERSION: Final = "getVersion"
 
+# Interfaces to probe, in order of preference, with their ports (without TLS, with TLS)
+_XML_RPC_PORTS: Final = (
+    (Interface.HMIP_RF, DETECTION_PORT_HMIP_RF),
+    (Interface.BIDCOS_RF, DETECTION_PORT_BIDCOS_RF),
+    (Interface.BIDCOS_WIRED, DETECTION_PORT_BIDCOS_WIRED),
+)
+
 # Sentinel value to signal that detection should abort (host unreachable)
 _ABORT_DETECTION: Final = object()
 
@@ -55,7 +62,7 @@ class DetectionConfig:
 
     host: str
     username: str = ""
-    password: str = ""
+    password: str = field(default="", repr=False)
     request_timeout: float = DEFAULT_TIMEOUT_CONFIG.backend_detection_request
     total_timeout: float = DEFAULT_TIMEOUT_CONFIG.backend_detection_total
     verify_tls: bool = False
@@ -144,103 +151,57 @@ async def _do_detect_backend(
     client_session: ClientSession | None = None,
 ) -> BackendDetectionResult | None:
     """Perform the actual backend detection logic."""
-    # Define ports to probe: (Interface, port, tls)
-    ports_to_probe: list[tuple[Interface, int, bool]] = [
-        # Try non-TLS ports first
-        (Interface.HMIP_RF, DETECTION_PORT_HMIP_RF[0], False),
-        (Interface.BIDCOS_RF, DETECTION_PORT_BIDCOS_RF[0], False),
-        (Interface.BIDCOS_WIRED, DETECTION_PORT_BIDCOS_WIRED[0], False),
-        # Then TLS ports
-        (Interface.HMIP_RF, DETECTION_PORT_HMIP_RF[1], True),
-        (Interface.BIDCOS_RF, DETECTION_PORT_BIDCOS_RF[1], True),
-        (Interface.BIDCOS_WIRED, DETECTION_PORT_BIDCOS_WIRED[1], True),
-    ]
+    if (found := await _probe_all_ports(config=config)) is None:
+        _LOGGER.info(i18n.tr(key="log.backend_detection.detect_backend.no_backend_found", host=config.host))
+        return None
 
-    for interface, port, tls in ports_to_probe:
-        _LOGGER.info(
-            i18n.tr(
-                key="log.backend_detection.detect_backend.probing",
-                host=config.host,
-                port=port,
-                tls=tls,
-                interface=interface,
-            )
-        )
+    interface, port, tls, version = found
+    _LOGGER.info(i18n.tr(key="log.backend_detection.detect_backend.found_version", version=version, port=port))
 
-        version = await _probe_xml_rpc_port(
-            host=config.host,
-            port=port,
-            tls=tls,
-            username=config.username,
-            password=config.password,
-            verify_tls=config.verify_tls,
-            request_timeout=config.request_timeout,
-        )
+    # Determine backend type from version string
+    backend = _determine_backend(version=version)
+    _LOGGER.info(i18n.tr(key="log.backend_detection.detect_backend.backend_type", backend=backend))
 
-        # Check if detection should abort (host unreachable)
-        if version is _ABORT_DETECTION:
-            _LOGGER.info(
-                i18n.tr(
-                    key="log.backend_detection.detect_backend.aborting",
-                    host=config.host,
-                )
-            )
-            break
-
-        if version is None:
-            continue
-
-        # Type narrowing: version is now str (not _ABORT_DETECTION or None)
-        assert isinstance(version, str)  # noqa: S101
-
-        _LOGGER.info(i18n.tr(key="log.backend_detection.detect_backend.found_version", version=version, port=port))
-
-        # Determine backend type from version string
-        backend = _determine_backend(version=version)
-        _LOGGER.info(i18n.tr(key="log.backend_detection.detect_backend.backend_type", backend=backend))
-
-        if backend in (Backend.HOMEGEAR, Backend.GODEVCCU):
-            # Homegear/GoDevCCU only supports BidCos-RF
-            return BackendDetectionResult(
-                backend=backend,
-                available_interfaces=(Interface.BIDCOS_RF,),
-                detected_port=port,
-                tls=tls,
-                host=config.host,
-                version=version,
-                auth_enabled=None,
-            )
-
-        # CCU: Query JSON-RPC for available interfaces
-        # This may raise AuthFailure if authentication fails
-        interfaces, auth_enabled, https_redirect_enabled = await _query_ccu_interfaces(
-            host=config.host,
-            username=config.username,
-            password=config.password,
-            verify_tls=config.verify_tls,
-            client_session=client_session,
-        )
-
-        if interfaces:
-            _LOGGER.info(i18n.tr(key="log.backend_detection.detect_backend.found_interfaces", interfaces=interfaces))
-        else:
-            # Fallback: use the interface we connected to
-            _LOGGER.info(i18n.tr(key="log.backend_detection.detect_backend.json_rpc_fallback"))
-            interfaces = (interface,)
-
+    if backend in (Backend.HOMEGEAR, Backend.GODEVCCU):
+        # Homegear/GoDevCCU only supports BidCos-RF
         return BackendDetectionResult(
-            backend=Backend.CCU,
-            available_interfaces=interfaces,
+            backend=backend,
+            available_interfaces=(Interface.BIDCOS_RF,),
             detected_port=port,
             tls=tls,
             host=config.host,
             version=version,
-            auth_enabled=auth_enabled,
-            https_redirect_enabled=https_redirect_enabled,
+            auth_enabled=None,
         )
 
-    _LOGGER.info(i18n.tr(key="log.backend_detection.detect_backend.no_backend_found", host=config.host))
-    return None
+    # CCU: Query JSON-RPC for available interfaces
+    # This may raise AuthFailure if authentication fails
+    interfaces, auth_enabled, https_redirect_enabled = await _query_ccu_interfaces(
+        host=config.host,
+        username=config.username,
+        password=config.password,
+        tls=tls,
+        verify_tls=config.verify_tls,
+        client_session=client_session,
+    )
+
+    if interfaces:
+        _LOGGER.info(i18n.tr(key="log.backend_detection.detect_backend.found_interfaces", interfaces=interfaces))
+    else:
+        # Fallback: use the interface we connected to
+        _LOGGER.info(i18n.tr(key="log.backend_detection.detect_backend.json_rpc_fallback"))
+        interfaces = (interface,)
+
+    return BackendDetectionResult(
+        backend=Backend.CCU,
+        available_interfaces=interfaces,
+        detected_port=port,
+        tls=tls,
+        host=config.host,
+        version=version,
+        auth_enabled=auth_enabled,
+        https_redirect_enabled=https_redirect_enabled,
+    )
 
 
 def _determine_backend(*, version: str) -> Backend:
@@ -251,6 +212,74 @@ def _determine_backend(*, version: str) -> Backend:
     if "godevccu" in version_lower:
         return Backend.GODEVCCU
     return Backend.CCU
+
+
+async def _probe_all_ports(*, config: DetectionConfig) -> tuple[Interface, int, bool, str] | None:
+    """
+    Probe the XML-RPC ports and return the first that answers as (interface, port, tls, version).
+
+    The TLS ports come first, all at once. The ports without TLS are only used if none of them
+    answers; there, the credentials are sent only if the backend asks for them.
+
+    Raises:
+        AuthFailure: If authentication fails with the provided credentials.
+
+    """
+    tls_results = await asyncio.gather(
+        *(
+            _probe_port(config=config, interface=interface, port=ports[1], tls=True, with_credentials=True)
+            for interface, ports in _XML_RPC_PORTS
+        ),
+        return_exceptions=True,
+    )
+    for (interface, ports), result in zip(_XML_RPC_PORTS, tls_results, strict=True):
+        if isinstance(result, BaseException):
+            raise result
+        # A timeout of a TLS port does not end the detection: a firewall may drop just these ports.
+        if isinstance(result, str):
+            return interface, ports[1], True, result
+
+    for interface, ports in _XML_RPC_PORTS:
+        try:
+            result = await _probe_port(
+                config=config, interface=interface, port=ports[0], tls=False, with_credentials=False
+            )
+        except AuthFailure:
+            if not config.username:
+                raise
+            result = await _probe_port(
+                config=config, interface=interface, port=ports[0], tls=False, with_credentials=True
+            )
+        if result is _ABORT_DETECTION:
+            _LOGGER.info(i18n.tr(key="log.backend_detection.detect_backend.aborting", host=config.host))
+            return None
+        if isinstance(result, str):
+            return interface, ports[0], False, result
+    return None
+
+
+async def _probe_port(
+    *, config: DetectionConfig, interface: Interface, port: int, tls: bool, with_credentials: bool
+) -> str | None | object:
+    """Probe one port with the settings of the detection."""
+    _LOGGER.info(
+        i18n.tr(
+            key="log.backend_detection.detect_backend.probing",
+            host=config.host,
+            port=port,
+            tls=tls,
+            interface=interface,
+        )
+    )
+    return await _probe_xml_rpc_port(
+        host=config.host,
+        port=port,
+        tls=tls,
+        username=config.username if with_credentials else "",
+        password=config.password if with_credentials else "",
+        verify_tls=config.verify_tls,
+        request_timeout=config.request_timeout,
+    )
 
 
 async def _probe_xml_rpc_port(
@@ -386,6 +415,7 @@ async def _query_ccu_interfaces(
     host: str,
     username: str,
     password: str,
+    tls: bool,
     verify_tls: bool,
     client_session: ClientSession | None,
 ) -> tuple[tuple[Interface, ...], bool | None, bool | None]:
@@ -393,7 +423,7 @@ async def _query_ccu_interfaces(
     Query CCU for available interfaces via JSON-RPC.
 
     Uses AioJsonRpcAioHttpClient to query system information.
-    Tries both HTTP (port 80) and HTTPS (port 443).
+    Tries HTTPS (port 443) first. HTTP (port 80) follows only if the backend was found without TLS.
 
     Returns:
         Tuple of (interfaces, auth_enabled, https_redirect_enabled).
@@ -403,11 +433,13 @@ async def _query_ccu_interfaces(
         AuthFailure: If authentication fails with the provided credentials.
 
     """
-    for port, tls in DETECTION_PORT_JSON_RPC:
+    for port, port_tls in DETECTION_PORT_JSON_RPC:
+        if tls and not port_tls:
+            continue
         result = await _query_json_rpc_interfaces(
             host=host,
             port=port,
-            tls=tls,
+            tls=port_tls,
             username=username,
             password=password,
             verify_tls=verify_tls,

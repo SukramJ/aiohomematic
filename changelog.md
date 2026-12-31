@@ -1,3 +1,56 @@
+# Version 2026.12.17 (2026-12-31)
+
+## What's Changed
+
+### Added
+
+- **`script/anonymize_session.py`** replaces addresses, names, serials, hosts and texts in an existing session
+  recording. With `--neutral-values` it also sets reported values and settings to the defaults of their parameters.
+- **A security policy** (`SECURITY.md`) and an audit profile (`notes/security/audit-profile.md`).
+
+### Changed
+
+- **Callbacks are tied to the registration.** The backend gets an id with a random part per central, and only callbacks
+  with this id are accepted. Interface ids and unique ids stay the same.
+- **`GET /health` answers with `status` and `started` only.**
+- **Unanswered pings mark the callback as dead**, also if other events arrive.
+- **The callback server refuses requests of a browser, compressed bodies and document types**, and limits batches, open
+  requests and waiting time.
+- **A command that is refused or not answered raises an exception.** `set_value` and `put_paramset` returned an empty
+  set before, which looked like success. The displayed value returns to the previous one at once.
+- **The state of a lock, cover or binary sensor is `None` until it has been read**, instead of locked, closed or the
+  default of the parameter. The same applies to a value that does not fit the type of its parameter.
+- **A newer command ends the repetition of older ones for the same function of a channel.** An opposite command is sent
+  also while the earlier one is not confirmed, and commands to one address keep their order.
+- **A switch is not turned on if its on time is refused.**
+- **Writing a system variable raises an exception if the CCU has not written it.** Control characters and line breaks in
+  system variables and in parameters of scripts raise a `ValidationException`. So do numbers that are not finite.
+- **Lock and stop commands are sent also while the circuit breaker is open.**
+- **The detection of a backend tries TLS first.** A central without TLS, or without a check of the certificate, logs one
+  warning at the start.
+- **Only the HTTPS redirect of the backend itself is followed**, to the same host and path. The log then asks to enable
+  TLS. All other redirects are refused.
+- **Answers of the backend are limited in size and total time**: 32 MiB for JSON-RPC, 64 MiB for XML-RPC, 1 GiB for a
+  backup.
+- **After a refused login the next attempt waits**, at most 60 seconds.
+- **"Randomize output" of a session recording also replaces names, serials, hosts and texts**, and the addresses
+  one-to-one. A recording ends after 600 seconds at the latest and is removed from memory after the automatic save.
+- **The export of a device definition** contains known fields only and replaces every address.
+- **The release is built from the tagged commit**, with pinned tools. The simulator for the tests is checked against a
+  checksum.
+
+### Fixed
+
+- **A device is removed only when the backend no longer lists it**, and rebuilt only once its new descriptions are there.
+- **Callbacks about devices no longer hold up events.**
+- **With delayed device creation each new device is listed once**, and only if the backend has it.
+- **A cache entry with an invalid address no longer prevents the start.** A cache that cannot be used is rebuilt.
+- **Caches, recordings and exports can be read by their owner only**, from the moment they are created.
+- **Removing a central also deletes its recordings**, and no longer the files of a central with a similar name.
+- **A cancelled request no longer fails the requests that wait for the same answer.**
+- **Session ids, passwords and written values are kept out of logs, incidents and recordings.**
+- **An HTTP error is reported also while a connection issue is known.**
+
 # Version 2026.12.16 (2026-12-30)
 
 ## What's Changed

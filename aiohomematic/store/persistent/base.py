@@ -125,9 +125,7 @@ class BasePersistentCache(ABC):
     async def clear(self) -> None:
         """Remove storage and clear content."""
         await self._storage.remove()
-        self._content.clear()
-        self._content.update(self._create_empty_content())
-        self._last_hash_saved = ""
+        self._clear_content()
 
     async def flush(self) -> None:
         """Flush any pending delayed saves immediately."""
@@ -141,6 +139,9 @@ class BasePersistentCache(ABC):
         derived structures or indexes. If the loaded schema version is
         older than the current SCHEMA_VERSION, VERSION_MISMATCH is returned
         to signal that the cache should be rebuilt.
+
+        Stored data that cannot be processed is a failed load, never an exception:
+        the content is empty then and LOAD_FAIL is returned.
 
         Returns:
             DataOperationResult indicating success/skip/failure/version_mismatch.
@@ -157,39 +158,12 @@ class BasePersistentCache(ABC):
             _LOGGER.debug("CACHE_LOAD: No data found for %s", self.storage_key)
             return DataOperationResult.NO_LOAD
 
-        _LOGGER.debug("CACHE_LOAD: Loaded data for %s (keys: %s)", self.storage_key, list(data.keys()))
-
-        # Check schema version - if outdated, attempt migration before falling back to cache clear
-        if (loaded_version := data.get("_schema_version", 1)) < self.SCHEMA_VERSION:
-            _LOGGER.info(  # i18n-log: ignore
-                "CACHE_LOAD: Schema outdated for %s (loaded=%s, current=%s), attempting migration",
-                self.storage_key,
-                loaded_version,
-                self.SCHEMA_VERSION,
-            )
-            try:
-                data = self._migrate_schema(data=data, from_version=loaded_version)
-            except Exception:  # noqa: BLE001 - migration of user data may fail for any reason; fall back to cache clear
-                _LOGGER.warning(  # i18n-log: ignore
-                    "CACHE_LOAD: Migration failed for %s, clearing cache",
-                    self.storage_key,
-                )
-                return DataOperationResult.VERSION_MISMATCH
-
-        # Remove schema version before processing
-        data.pop("_schema_version", None)
-
-        # Hashing and normalizing a large cache is pure CPU work. Run it off the
-        # event loop so the loop keeps serving I/O meanwhile.
-        if (loaded_hash := await asyncio.to_thread(hash_sha256, value=data)) == self._last_hash_saved:
-            return DataOperationResult.NO_LOAD
-        prepared = await asyncio.to_thread(self._prepare_loaded_content, data=data)
-
-        self._content.clear()
-        self._content.update(data)
-        self._process_loaded_content(data=prepared)
-        self._last_hash_saved = loaded_hash
-        return DataOperationResult.LOAD_SUCCESS
+        try:
+            return await self._load_data(data=data)
+        except Exception:
+            _LOGGER.exception("CACHE: Failed to process the content of %s", self.storage_key)  # i18n-log: ignore
+            self._clear_content()
+            return DataOperationResult.LOAD_FAIL
 
     async def save(self) -> DataOperationResult:
         """
@@ -244,6 +218,12 @@ class BasePersistentCache(ABC):
             delay=delay,
         )
 
+    def _clear_content(self) -> None:
+        """Clear the in-memory content. Subclasses extend this to clear their indexes."""
+        self._content.clear()
+        self._content.update(self._create_empty_content())
+        self._last_hash_saved = ""
+
     @abstractmethod
     def _create_empty_content(self) -> dict[str, Any]:
         """
@@ -255,6 +235,42 @@ class BasePersistentCache(ABC):
             Empty dict structure for this cache type.
 
         """
+
+    async def _load_data(self, *, data: dict[str, Any]) -> DataOperationResult:
+        """Check the version of the loaded data, migrate it if needed and take it over."""
+        _LOGGER.debug("CACHE_LOAD: Loaded data for %s (keys: %s)", self.storage_key, list(data.keys()))
+
+        # Check schema version - if outdated, attempt migration before falling back to cache clear
+        if (loaded_version := data.get("_schema_version", 1)) < self.SCHEMA_VERSION:
+            _LOGGER.info(  # i18n-log: ignore
+                "CACHE_LOAD: Schema outdated for %s (loaded=%s, current=%s), attempting migration",
+                self.storage_key,
+                loaded_version,
+                self.SCHEMA_VERSION,
+            )
+            try:
+                data = self._migrate_schema(data=data, from_version=loaded_version)
+            except Exception:  # noqa: BLE001 - migration of user data may fail for any reason; fall back to cache clear
+                _LOGGER.warning(  # i18n-log: ignore
+                    "CACHE_LOAD: Migration failed for %s, clearing cache",
+                    self.storage_key,
+                )
+                return DataOperationResult.VERSION_MISMATCH
+
+        # Remove schema version before processing
+        data.pop("_schema_version", None)
+
+        # Hashing and normalizing a large cache is pure CPU work. Run it off the
+        # event loop so the loop keeps serving I/O meanwhile.
+        if (loaded_hash := await asyncio.to_thread(hash_sha256, value=data)) == self._last_hash_saved:
+            return DataOperationResult.NO_LOAD
+        prepared = await asyncio.to_thread(self._prepare_loaded_content, data=data)
+
+        self._content.clear()
+        self._content.update(data)
+        self._process_loaded_content(data=prepared)
+        self._last_hash_saved = loaded_hash
+        return DataOperationResult.LOAD_SUCCESS
 
     def _migrate_schema(self, *, data: dict[str, Any], from_version: int) -> dict[str, Any]:
         """

@@ -51,7 +51,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 import logging
-from typing import TYPE_CHECKING, Any, Final, TypeVar
+from typing import TYPE_CHECKING, Any, Final, TypeVar, cast
 
 from aiohomematic.central.events.internal import RequestCoalescedEvent
 from aiohomematic.metrics import MetricKeys, emit_counter
@@ -72,6 +72,7 @@ class _PendingRequest:
     future: asyncio.Future[Any]
     created_at: datetime = field(default_factory=datetime.now)
     waiter_count: int = 1
+    is_abandoned: bool = False  # The executing caller was cancelled before there was a result
 
 
 class RequestCoalescer:
@@ -159,55 +160,21 @@ class RequestCoalescer:
         ------
             Any exception raised by the executor is propagated to all waiters
 
+        If the caller that executes the request is cancelled, one of the waiting callers executes
+        it instead. A cancelled waiting caller does not affect the others.
+
         """
         self._total_requests += 1
-
-        # Atomically check-and-register under lock to prevent duplicate execution.
-        # The lock is released before any await to allow concurrent coalescing.
-        existing_future: asyncio.Future[T] | None = None
-        async with self._lock:
-            if key in self._pending:
-                pending = self._pending[key]
-                pending.waiter_count += 1
-                self._emit_coalesced_counter()
-                _LOGGER.debug(
-                    "COALESCER[%s]: Coalescing request for key=%s (waiters=%d)",
-                    self._name,
-                    key,
-                    pending.waiter_count,
-                )
-                self._emit_coalesce_event(key=key, coalesced_count=pending.waiter_count)
-                existing_future = pending.future
-            else:
-                # Create a new pending request
-                loop = asyncio.get_running_loop()
-                future: asyncio.Future[T] = loop.create_future()
-                self._pending[key] = _PendingRequest(future=future)
-                self._executed_requests += 1
-
-        # Await outside lock to allow other requests to coalesce
-        if existing_future is not None:
-            return await existing_future
-
-        # Execute the actual request (outside lock)
-        _LOGGER.debug(
-            "COALESCER[%s]: Executing request for key=%s",
-            self._name,
-            key,
-        )
-
-        try:
-            result = await executor()
-            future.set_result(result)  # type: ignore[possibly-undefined]  # defined in else-branch when existing_future is None
-        except Exception as exc:
-            self._emit_failure_counter()
-            future.set_exception(exc)  # type: ignore[possibly-undefined]
-            raise
-        else:
-            return result
-        finally:
-            # Clean up the pending entry
-            del self._pending[key]
+        while True:
+            pending, is_executor = await self._get_or_register(key=key)
+            if is_executor:
+                return await self._execute_pending(key=key, pending=pending, executor=executor)
+            try:
+                # Await outside lock to allow other requests to coalesce
+                return cast(T, await asyncio.shield(pending.future))
+            except asyncio.CancelledError:
+                if not pending.is_abandoned or ((task := asyncio.current_task()) is not None and task.cancelling()):
+                    raise
 
     def _emit_coalesce_event(self, *, key: str, coalesced_count: int) -> None:
         """
@@ -250,6 +217,49 @@ class RequestCoalescer:
             event_bus=self._event_bus,
             key=MetricKeys.coalescer_failure(interface_id=self._interface_id),
         )
+
+    async def _execute_pending(self, *, key: str, pending: _PendingRequest, executor: Callable[[], Awaitable[T]]) -> T:
+        """Execute the request and share the outcome with the waiting callers."""
+        _LOGGER.debug("COALESCER[%s]: Executing request for key=%s", self._name, key)
+        try:
+            result = await executor()
+        except Exception as exc:
+            self._emit_failure_counter()
+            if not pending.future.done():
+                pending.future.set_exception(exc)
+                # Mark as retrieved: the exception is raised here, also when nobody else is waiting.
+                pending.future.exception()
+            raise
+        else:
+            if not pending.future.done():
+                pending.future.set_result(result)
+            return result
+        finally:
+            if self._pending.get(key) is pending:
+                del self._pending[key]
+            if not pending.future.done():
+                pending.is_abandoned = True
+                pending.future.cancel()
+
+    async def _get_or_register(self, *, key: str) -> tuple[_PendingRequest, bool]:
+        """
+        Return the pending request of the key, and whether the caller has to execute it.
+
+        The check-and-register operation is protected by the lock to ensure atomicity.
+        """
+        async with self._lock:
+            if (pending := self._pending.get(key)) is None:
+                pending = _PendingRequest(future=asyncio.get_running_loop().create_future())
+                self._pending[key] = pending
+                self._executed_requests += 1
+                return pending, True
+            pending.waiter_count += 1
+            self._emit_coalesced_counter()
+            _LOGGER.debug(
+                "COALESCER[%s]: Coalescing request for key=%s (waiters=%d)", self._name, key, pending.waiter_count
+            )
+            self._emit_coalesce_event(key=key, coalesced_count=pending.waiter_count)
+            return pending, False
 
 
 def make_coalesce_key(*, method: str, args: tuple[Any, ...]) -> str:

@@ -237,6 +237,7 @@ class _FakeCentral:
             data_cache=SimpleNamespace(add_data=lambda **kw: None),
             device_descriptions=SimpleNamespace(get_device_descriptions=lambda **kw: None),
             incident_store=None,
+            callback_id_store=SimpleNamespace(get_callback_id=lambda *, interface_id: f"{interface_id}-suffix"),
             recorder=SimpleNamespace(),
         )
 

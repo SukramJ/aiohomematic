@@ -1095,6 +1095,11 @@ class TestSessionRecorder:
         result = rec.get(rpc_type=str(RPCType.XML_RPC), method=method, params=params)
         assert result == response
 
+        # Calls with the id of the registration are not recorded
+        for method_with_id in ("clientServerInitialized", "init", "ping"):
+            rec.add_xml_rpc_session(method=method_with_id, params=params, response=response)
+            assert rec.get(rpc_type=str(RPCType.XML_RPC), method=method_with_id, params=params) is None
+
     @pytest.mark.asyncio
     async def test_add_xml_rpc_session_with_exception(self, tmp_path) -> None:
         """Test adding XML-RPC session with exception."""

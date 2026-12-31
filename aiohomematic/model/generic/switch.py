@@ -10,6 +10,7 @@ from typing import override
 
 from aiohomematic.const import DataPointCategory, Parameter, ParameterType
 from aiohomematic.decorators import inspector
+from aiohomematic.exceptions import BaseHomematicException
 from aiohomematic.model.data_point import CallParameterCollector
 from aiohomematic.model.generic.data_point import GenericDataPoint
 
@@ -40,16 +41,28 @@ class DpSwitch(GenericDataPoint[bool | None, bool]):
 
     @inspector
     async def turn_on(self, *, on_time: float | None = None, collector: CallParameterCollector | None = None) -> None:
-        """Turn the switch on, bounded by an explicit or staged on_time."""
+        """
+        Turn the switch on, bounded by an explicit or staged on_time.
+
+        The on_time is sent first. The switch is not turned on if the on_time is refused, or if a
+        newer command was issued in the meantime.
+        """
         if on_time is not None:
             self.set_timer_on_time(on_time=on_time)
         if (timer := self.get_and_start_timer()) is not None:
-            await self._client.set_value(
-                channel_address=self._channel.address,
-                paramset_key=self._paramset_key,
-                parameter=Parameter.ON_TIME,
-                value=float(timer),
-            )
+            command_id = self.begin_command(value=True)
+            try:
+                sent_values = await self._client.set_value(
+                    channel_address=self._channel.address,
+                    paramset_key=self._paramset_key,
+                    parameter=Parameter.ON_TIME,
+                    value=float(timer),
+                )
+            except BaseHomematicException:
+                self.reset_timer_on_time()
+                raise
+            if not sent_values or not self.is_latest_command(command_id=command_id):
+                return
         await self.send_value(value=True, collector=collector)
 
     def _get_value(self) -> bool | None:

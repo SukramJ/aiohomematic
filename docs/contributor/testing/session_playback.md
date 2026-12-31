@@ -76,7 +76,7 @@ The value at the deepest level is the raw RPC response.
 The `SessionRecorder` in `aiohomematic/store/persistent/session.py` records the
 system init when `OptionalSettings.SR_RECORD_SYSTEM_INIT` is set in `CentralConfig`
 (for `DEFAULT_SESSION_RECORDER_START_FOR_SECONDS` after `start()`, then it saves).
-`OptionalSettings.SR_DISABLE_RANDOMIZE_OUTPUT` keeps the device addresses as recorded:
+`OptionalSettings.SR_DISABLE_RANDOMIZE_OUTPUT` saves the recording as it is, with all addresses and names:
 
 ```python
 config = CentralConfig(
@@ -88,12 +88,13 @@ config = CentralConfig(
 Or programmatically:
 
 ```python
-await recorder.activate(on_time=30, auto_save=True, randomize_output=True)
+await recorder.activate(on_time=30, auto_save=True, randomize_output=True, use_ts_in_file_name=True)
 ```
 
-- `on_time`: Auto-deactivate after N seconds (0 = manual deactivation)
-- `auto_save`: Save automatically on deactivation
-- `randomize_output`: Shuffle the device addresses among each other for privacy
+- `on_time`: Auto-deactivate after N seconds. With 0 the recording can be ended with
+  `deactivate()`. In every case it ends after 600 seconds at the latest.
+- `auto_save`: Save automatically when the time is over. The recording is removed from memory then.
+- `randomize_output`: Anonymize the saved recording, see [below](#anonymized-recordings)
 
 ### What gets recorded
 
@@ -114,8 +115,35 @@ await recorder.save(randomize_output=True, use_ts_in_file_name=True)
 ```
 
 Sessions are saved to `{storage_dir}/session/` as ZIP files.
-When `randomize_output=True`, the device addresses are shuffled among each other
-for privacy, so an address no longer belongs to the same device model.
+
+### Anonymized recordings
+
+With `randomize_output=True` the recording is rewritten by `anonymize_session()` in
+`aiohomematic/store/session_anonymizer.py` before it is saved. Every value is replaced
+consistently in the parameters and in the answers, so the recording is still playable:
+
+| Replaced                                                                        | By                                                           |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| Addresses of devices, channels, groups, teams and gateways, RF addresses        | A random one of the same form, one-to-one                    |
+| Names of devices, channels, rooms, functions, programs, system variables, links | `Name <n>`; equal names stay equal, a channel suffix is kept |
+| Descriptions                                                                    | `Description`; markers such as `HAHM` are kept               |
+| Text values of system variables, metadata and parameters of the type `STRING`   | A random text of the same form                               |
+| Names of the values of a system variable                                        | `Value <n>`                                                  |
+| Serial and host name of the backend, IP addresses, hosts in URLs, interface ids | Neutral values                                               |
+| Session id, user name and password                                              | The values the session player uses                           |
+
+Models, firmware versions, parameters, numbers, switching states and all times are kept. A
+number such as a meter reading or the time a program ran is therefore still in the file. Look
+at the content before you publish a recording.
+
+A recording that was saved without this can be anonymized later:
+
+```bash
+PYTHONPATH=. python script/anonymize_session.py recorded.zip anonymized.zip
+```
+
+`--keep-addresses` keeps the addresses of the recorded devices. Use it only if they are random
+already and tests reference them.
 
 ## How sessions are played back
 
@@ -266,9 +294,8 @@ PYTHONPATH=. python script/record_godevccu_session.py
 
 The script runs a central with `start_direct=True` (so the central calls
 `listDevices` itself, which the playback needs) and the optional settings
-`SR_RECORD_SYSTEM_INIT` and `SR_DISABLE_RANDOMIZE_OUTPUT`. Do not randomize this
-recording: randomizing shuffles the device addresses, and the playback tests
-reference devices by address.
+`SR_RECORD_SYSTEM_INIT` and `SR_DISABLE_RANDOMIZE_OUTPUT`. Do not anonymize this
+recording: its devices are not real, and the playback tests reference them by address.
 
 ### Session from a live backend
 

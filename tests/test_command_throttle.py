@@ -326,6 +326,7 @@ class _FakeCentral:
                 get_device_descriptions=lambda **kwargs: None,
             ),
             incident_store=None,
+            callback_id_store=SimpleNamespace(get_callback_id=lambda *, interface_id: f"{interface_id}-suffix"),
         )
 
     @property

@@ -91,7 +91,7 @@ class HomegearBackend(BaseBackend):
         """Check connection via clientServerInitialized."""
         try:
             # Homegear uses clientServerInitialized instead of ping
-            await self._proxy.clientServerInitialized(self._interface_id)
+            await self._proxy.clientServerInitialized(caller_id or self._interface_id)
         except BaseHomematicException:
             return False
         return True

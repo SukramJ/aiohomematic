@@ -25,7 +25,13 @@ from typing import TYPE_CHECKING, Any, Final, Self, cast
 from slugify import slugify
 
 from aiohomematic import compat, i18n
-from aiohomematic.const import FILE_NAME_TS_PATTERN, FILE_SESSION_RECORDER, SUB_DIRECTORY_SESSION, RPCType
+from aiohomematic.const import (
+    FILE_NAME_TS_PATTERN,
+    FILE_SESSION_RECORDER,
+    RPC_METHODS_WITH_CALLBACK_ID,
+    SUB_DIRECTORY_SESSION,
+    RPCType,
+)
 from aiohomematic.property_decorators import DelegatedProperty
 from aiohomematic.store.serialization import cleanup_params_for_session, freeze_params, unfreeze_params
 from aiohomematic.support import extract_exc_args
@@ -194,7 +200,9 @@ class SessionRecorder:
     def add_xml_rpc_session(
         self, *, method: str, params: tuple[Any, ...], response: Any | None = None, session_exc: Exception | None = None
     ) -> None:
-        """Add rpc session to content."""
+        """Add rpc session to content, except calls that carry the id of the registration."""
+        if method in RPC_METHODS_WITH_CALLBACK_ID:
+            return
         try:
             if session_exc:
                 self.set(

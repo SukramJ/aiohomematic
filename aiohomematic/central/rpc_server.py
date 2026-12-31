@@ -10,30 +10,75 @@ This is the standard XML-RPC server implementation (see ADR 0012).
 """
 
 import asyncio
+from collections import Counter
 import contextlib
+from functools import partial
 import logging
+import re
 import time
 from typing import TYPE_CHECKING, Any, Final, Self, cast
+from weakref import WeakValueDictionary
 from xml.parsers.expat import ExpatError
 import xmlrpc.client
 
 from aiohttp import web
 
 from aiohomematic import client as hmcl, compat, i18n
-from aiohomematic.const import IP_ANY_V4, MAX_RPC_BACKGROUND_TASKS, PORT_ANY, SystemEventType, UpdateDeviceHint
+from aiohomematic.const import (
+    ADDRESS_SEPARATOR,
+    IP_ANY_V4,
+    MAX_RPC_BACKGROUND_TASKS,
+    MAX_RPC_DEVICE_TASKS,
+    MAX_RPC_MULTICALL_CALLS,
+    MAX_RPC_NEW_DEVICES_TASKS,
+    MAX_RPC_PARALLEL_DEVICE_TASKS,
+    PORT_ANY,
+    Parameter,
+    SystemEventType,
+    UpdateDeviceHint,
+)
 from aiohomematic.interfaces.central import RpcServerCentralProtocol
 from aiohomematic.metrics import MetricKeys, emit_counter, emit_gauge, emit_latency
 from aiohomematic.property_decorators import DelegatedProperty
 from aiohomematic.schemas import normalize_device_description
-from aiohomematic.support import log_boundary_error
 from aiohomematic.support.address import get_device_address
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Coroutine
 
     from aiohomematic.central.events import EventBus
 
 _LOGGER: Final = logging.getLogger(__name__)
+
+# Text of a peer in a log line or fault is cut to this length
+_PEER_TEXT_LIMIT: Final = 64
+# Conditions a peer can cause are logged once per interval (seconds)
+_PEER_LOG_INTERVAL: Final = 60.0
+# Larger bodies are parsed in the executor
+_MAX_INLINE_PARSE_SIZE: Final = 256 * 1024
+# Time a peer has to send the body of a request (seconds)
+_BODY_TIMEOUT: Final = 30.0
+# Idle time of a connection. The backend sends at least a PONG every 15 seconds.
+_KEEPALIVE_TIMEOUT: Final = 75.0
+# Requests in progress. An interface process of a CCU uses up to three connections (measured in go-hmrpc).
+_MAX_REQUESTS: Final = 256
+_MAX_REQUESTS_PER_PEER: Final = 64
+
+# The callback interface. rfd and hs485d ask with system.listMethods whether replaceDevice is part of it.
+_CALLBACK_METHODS: Final = (
+    "deleteDevices",
+    "error",
+    "event",
+    "listDevices",
+    "newDevices",
+    "readdedDevice",
+    "replaceDevice",
+    "updateDevice",
+)
+_METHODS_WITHOUT_MULTICALL: Final = frozenset({"listDevices"})
+
+# Address of a device or channel. rfd puts a "*" in front of the address of a team.
+_ADDRESS_PATTERN: Final = re.compile(r"\*?[0-9A-Za-z_.-]{1,64}(?::[0-9]{1,5})?")
 
 # Type alias for async method handlers
 type AsyncMethodHandler = Callable[..., Awaitable[Any]]
@@ -41,6 +86,60 @@ type AsyncMethodHandler = Callable[..., Awaitable[Any]]
 
 class XmlRpcProtocolError(Exception):
     """Exception for XML-RPC protocol errors."""
+
+
+class _RateLimitedLogger:
+    """
+    Log conditions that any peer can cause as often as it likes.
+
+    The first message of a kind within the interval is logged with its level, further
+    ones on DEBUG.
+    """
+
+    __slots__ = ("_last_logged",)
+
+    def __init__(self) -> None:
+        """Initialize the logger."""
+        self._last_logged: Final[dict[str, float]] = {}
+
+    def log(self, *, kind: str, message: str, level: int = logging.WARNING) -> None:
+        """Log the message. The kind must come from the code, not from the peer."""
+        now = time.monotonic()
+        if (last := self._last_logged.get(kind)) is not None and now - last < _PEER_LOG_INTERVAL:
+            _LOGGER.debug("%s", message)
+            return
+        self._last_logged[kind] = now
+        _LOGGER.log(level, "%s", message)
+
+
+def _peer_text(*, value: Any, limit: int = _PEER_TEXT_LIMIT) -> str:
+    """Return text sent by a peer in a form that fits into one line of a log or fault."""
+    text = str(value)
+    shown = repr(text[:limit])
+    return f"{shown}..." if len(text) > limit else shown
+
+
+def _refuse_doctype(*args: Any) -> None:  # kwonly: disable
+    """Refuse a document type declaration (expat handler)."""
+    raise XmlRpcProtocolError(i18n.tr(key="exception.central.rpc_server.invalid_xml", error="DOCTYPE"))
+
+
+def _parse_request(*, xml_data: bytes) -> tuple[tuple[Any, ...], str | None]:
+    """Parse an XML-RPC request like xmlrpc.client.loads(), without document type declarations."""
+    parser, unmarshaller = xmlrpc.client.getparser(use_builtin_types=True)
+    parser._parser.StartDoctypeDeclHandler = _refuse_doctype  # type: ignore[attr-defined]  # pylint: disable=protected-access
+    try:
+        parser.feed(xml_data)
+        parser.close()
+        return cast(tuple[Any, ...], unmarshaller.close()), unmarshaller.getmethodname()
+    except XmlRpcProtocolError:
+        raise
+    except ExpatError as err:
+        raise XmlRpcProtocolError(i18n.tr(key="exception.central.rpc_server.invalid_xml", error=err)) from err
+    except Exception as err:
+        raise XmlRpcProtocolError(
+            i18n.tr(key="exception.central.rpc_server.parse_error", error=_peer_text(value=err))
+        ) from err
 
 
 class AsyncXmlRpcDispatcher:
@@ -54,6 +153,7 @@ class AsyncXmlRpcDispatcher:
     def __init__(self) -> None:
         """Initialize the dispatcher."""
         self._methods: Final[dict[str, AsyncMethodHandler]] = {}
+        self._peer_logger: Final = _RateLimitedLogger()
 
     async def dispatch(self, *, xml_data: bytes) -> bytes:
         """
@@ -66,36 +166,17 @@ class AsyncXmlRpcDispatcher:
             XML-RPC response as bytes
 
         """
+        if len(xml_data) > _MAX_INLINE_PARSE_SIZE:
+            params, method_name = await asyncio.to_thread(_parse_request, xml_data=xml_data)
+        else:
+            params, method_name = _parse_request(xml_data=xml_data)
+
+        _LOGGER.debug("XML-RPC dispatch: method=%s, %i params", _peer_text(value=method_name), len(params))
+
         try:
-            params, method_name = xmlrpc.client.loads(
-                xml_data,
-                use_builtin_types=True,
-            )
-        except ExpatError as err:
-            raise XmlRpcProtocolError(i18n.tr(key="exception.central.rpc_server.invalid_xml", error=err)) from err
-        except Exception as err:
-            raise XmlRpcProtocolError(i18n.tr(key="exception.central.rpc_server.parse_error", error=err)) from err
-
-        _LOGGER.debug(
-            "XML-RPC dispatch: method=%s, params=%s",
-            method_name,
-            params[:2] if len(params) > 2 else params,
-        )
-
-        # Look up method
-        if method_name not in self._methods:
-            fault = xmlrpc.client.Fault(
-                faultCode=-32601,
-                faultString=f"Method not found: {method_name}",
-            )
-            return xmlrpc.client.dumps(fault, allow_none=True).encode("utf-8")
-
-        # Execute method
-        try:
-            handler = self._methods[method_name]
             # XML-RPC requires a tuple for response
             # Homematic expects acknowledgment (True) for None results
-            if (result := await handler(*params)) is None:
+            if (result := await self._get_method(name=method_name)(*params)) is None:
                 result = True
 
             return xmlrpc.client.dumps(
@@ -103,34 +184,30 @@ class AsyncXmlRpcDispatcher:
                 methodresponse=True,
                 allow_none=True,
             ).encode("utf-8")
-        except Exception as err:
-            _LOGGER.exception(i18n.tr(key="log.central.rpc_server.method_failed", method_name=method_name))
-            fault = xmlrpc.client.Fault(
-                faultCode=-32603,
-                faultString=str(err),
+        except Exception as err:  # noqa: BLE001 - any handler failure is answered with an XML-RPC fault
+            return xmlrpc.client.dumps(self._to_fault(method_name=method_name, err=err), allow_none=True).encode(
+                "utf-8"
             )
-            return xmlrpc.client.dumps(fault, allow_none=True).encode("utf-8")
-
-    def register_instance(self, *, instance: object) -> None:
-        """
-        Register all public methods of an instance.
-
-        Methods starting with underscore are ignored.
-        camelCase methods are registered as-is (required by Homematic protocol).
-        """
-        for name in dir(instance):
-            if name.startswith("_"):
-                continue
-            method = getattr(instance, name)
-            if callable(method):
-                self._methods[name] = method
 
     def register_introspection_functions(self) -> None:
-        """Register XML-RPC introspection methods."""
+        """Register the system methods the backend calls."""
         self._methods["system.listMethods"] = self._system_list_methods
-        self._methods["system.methodHelp"] = self._system_method_help
-        self._methods["system.methodSignature"] = self._system_method_signature
         self._methods["system.multicall"] = self._system_multicall
+
+    def register_methods(self, *, instance: object, names: tuple[str, ...]) -> None:
+        """
+        Register the named methods of an instance.
+
+        camelCase methods are registered as-is (required by Homematic protocol).
+        """
+        for name in names:
+            self._methods[name] = getattr(instance, name)
+
+    def _get_method(self, *, name: Any) -> AsyncMethodHandler:
+        """Return the handler of a method."""
+        if isinstance(name, str) and (method := self._methods.get(name)):
+            return method
+        raise xmlrpc.client.Fault(faultCode=-32601, faultString=f"Method not found: {_peer_text(value=name)}")
 
     async def _system_list_methods(
         self,
@@ -139,20 +216,6 @@ class AsyncXmlRpcDispatcher:
     ) -> list[str]:
         """Return list of available methods."""
         return sorted(self._methods.keys())
-
-    async def _system_method_help(self, method_name: str, /) -> str:
-        """Return help string for a method."""
-        if method := self._methods.get(method_name):
-            return method.__doc__ or ""
-        return ""
-
-    async def _system_method_signature(
-        self,
-        method_name: str,
-        /,
-    ) -> str:
-        """Return signature for a method (not implemented)."""
-        return "signatures not supported"
 
     async def _system_multicall(
         self,
@@ -163,7 +226,8 @@ class AsyncXmlRpcDispatcher:
         Execute multiple method calls in a single request.
 
         This is the standard XML-RPC multicall method used by the Homematic
-        backend to batch multiple event notifications together.
+        backend to batch multiple event notifications together. Calls that answer
+        with more than an acknowledgment are not part of a batch.
 
         Args:
             calls: List of dicts with 'methodName' and 'params' keys
@@ -172,25 +236,104 @@ class AsyncXmlRpcDispatcher:
             List of results (each wrapped in a list) or fault dicts.
 
         """
+        if not isinstance(calls, list) or len(calls) > MAX_RPC_MULTICALL_CALLS:
+            raise xmlrpc.client.Fault(
+                faultCode=-32602, faultString=f"system.multicall: a list of at most {MAX_RPC_MULTICALL_CALLS} calls"
+            )
         results: list[Any] = []
         for call in calls:
-            method_name = call.get("methodName", "")
-            params = call.get("params", [])
-
-            if method_name not in self._methods:
-                results.append({"faultCode": -32601, "faultString": f"Method not found: {method_name}"})
-                continue
-
+            method_name = call.get("methodName", "") if isinstance(call, dict) else ""
             try:
-                handler = self._methods[method_name]
-                result = await handler(*params)
+                handler = self._get_method(name=method_name)
+                if method_name.startswith("system.") or method_name in _METHODS_WITHOUT_MULTICALL:
+                    raise xmlrpc.client.Fault(
+                        faultCode=-32601, faultString=f"Method not available in system.multicall: {method_name}"
+                    )
+                result = await handler(*call.get("params", []))
                 # XML-RPC multicall wraps each result in a list
                 results.append([result if result is not None else True])
             except Exception as err:  # noqa: BLE001 - multicall must convert any handler failure to XML-RPC fault
-                _LOGGER.debug("Multicall method %s failed: %s", method_name, err)
-                results.append({"faultCode": -32603, "faultString": str(err)})
+                fault = self._to_fault(method_name=method_name, err=err)
+                results.append({"faultCode": fault.faultCode, "faultString": fault.faultString})
 
         return results
+
+    def _to_fault(self, *, method_name: Any, err: Exception) -> xmlrpc.client.Fault:
+        """Return the fault for the failure of a method and log it."""
+        if isinstance(err, xmlrpc.client.Fault):
+            return err
+        self._peer_logger.log(
+            kind="method_failed",
+            message=i18n.tr(
+                key="log.central.rpc_server.method_failed",
+                method_name=_peer_text(value=method_name),
+                error=f"{type(err).__name__}: {_peer_text(value=err)}",
+            ),
+            level=logging.ERROR,
+        )
+        _LOGGER.debug("XML-RPC method failed", exc_info=err)
+        return xmlrpc.client.Fault(faultCode=-32603, faultString=_peer_text(value=err, limit=200))
+
+
+class _DeviceTaskQueue:
+    """
+    Run the device callbacks of one interface.
+
+    They are answered at once and carried out afterwards. Each of them makes the library
+    call the backend, so only a few run at the same time. Of equal ones, one runs and one
+    waits; further ones are covered by the waiting one. Events do not pass through here: whatever is waiting does not hold them up.
+    """
+
+    __slots__ = ("_locks", "_new_devices", "_semaphore", "_tasks", "_waiting")
+
+    def __init__(self) -> None:
+        """Initialize the queue."""
+        self._semaphore: Final = asyncio.Semaphore(MAX_RPC_PARALLEL_DEVICE_TASKS)
+        self._locks: Final[WeakValueDictionary[tuple[Any, ...], asyncio.Lock]] = WeakValueDictionary()
+        self._tasks: Final[set[asyncio.Task[None]]] = set()
+        self._new_devices: Final[set[asyncio.Task[None]]] = set()
+        self._waiting: Final[set[tuple[Any, ...]]] = set()
+
+    @property
+    def tasks(self) -> frozenset[asyncio.Task[None]]:
+        """Return the tasks that wait or run."""
+        return frozenset(self._tasks)
+
+    def is_waiting(self, *, key: tuple[Any, ...]) -> bool:
+        """Return if an equal call has not started yet."""
+        return key in self._waiting
+
+    def start(
+        self, *, key: tuple[Any, ...] | None, target: Callable[[], Coroutine[Any, Any, None]], name: str
+    ) -> asyncio.Task[None] | None:
+        """Start a call. Without a key it carries new devices. Return None if the limit is reached."""
+        if len(self._tasks) >= MAX_RPC_DEVICE_TASKS or (
+            key is None and len(self._new_devices) >= MAX_RPC_NEW_DEVICES_TASKS
+        ):
+            return None
+        # The tasks of a key keep its lock alive
+        lock = asyncio.Lock()
+        if key is not None:
+            lock = self._locks.setdefault(key, lock)
+            self._waiting.add(key)
+
+        async def _run() -> None:
+            """Run the call when it is its turn."""
+            async with lock, self._semaphore:
+                if key is not None:
+                    self._waiting.discard(key)
+                await target()
+
+        task: asyncio.Task[None] = asyncio.create_task(_run(), name=name)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        if key is None:
+            self._new_devices.add(task)
+            task.add_done_callback(self._new_devices.discard)
+        else:
+            # A cancelled task may not have come to its turn
+            task.add_done_callback(lambda _: self._waiting.discard(key) if task.cancelled() else None)
+        return task
 
 
 # pylint: disable=invalid-name
@@ -198,7 +341,9 @@ class AsyncRPCFunctions:
     """
     Async implementation of RPC callback functions.
 
-    Method names use camelCase as required by Homematic XML-RPC protocol.
+    Method names use camelCase as required by Homematic XML-RPC protocol. The first
+    parameter is the callback id the library gave the backend in ``init()``. It is
+    translated here; everything behind this class works with the interface id.
     """
 
     # Disable kw-only linter for protocol compatibility
@@ -209,143 +354,150 @@ class AsyncRPCFunctions:
         self._rpc_server: Final = rpc_server
         # Store task references to prevent garbage collection (RUF006)
         self._background_tasks: Final[set[asyncio.Task[None]]] = set()
+        self._device_task_queues: Final[dict[str, _DeviceTaskQueue]] = {}
+        self._peer_logger: Final = _RateLimitedLogger()
 
     @property
     def active_tasks_count(self) -> int:
         """Return the number of active background tasks."""
-        return len(self._background_tasks)
+        return len(self._background_tasks) + sum(len(queue.tasks) for queue in self._device_task_queues.values())
 
     async def cancel_background_tasks(self) -> None:
         """Cancel all background tasks and wait for them to complete."""
-        if not self._background_tasks:
+        tasks = self._background_tasks.union(*(queue.tasks for queue in self._device_task_queues.values()))
+        if not tasks:
             return
 
-        _LOGGER.debug(
-            "Cancelling %d background tasks",
-            len(self._background_tasks),
-        )
+        _LOGGER.debug("Cancelling %d background tasks", len(tasks))
 
-        # Cancel all tasks
-        for task in self._background_tasks:
+        for task in tasks:
             task.cancel()
 
         # Wait for all tasks to complete (with timeout)
-        if self._background_tasks:
-            await asyncio.wait(
-                self._background_tasks,
-                timeout=5.0,
-            )
+        await asyncio.wait(tasks, timeout=5.0)
 
     async def deleteDevices(
         self,
-        interface_id: str,
+        callback_id: str,
         addresses: list[str],
         /,
     ) -> None:
         """Delete devices sent from the backend."""
-        if entry := self._get_central_entry(interface_id=interface_id):
-            # Fire-and-forget: schedule task and return immediately
-            self._create_background_task(
-                entry.central.device_coordinator.delete_devices(
-                    interface_id=interface_id,
-                    addresses=tuple(addresses),
+        if (resolved := self._resolve(callback_id=callback_id)) is None:
+            return
+        entry, interface_id = resolved
+        if valid := self._get_valid_addresses(method="deleteDevices", interface_id=interface_id, addresses=addresses):
+            self._start_device_task(
+                interface_id=interface_id,
+                key=("deleteDevices", valid),
+                target=partial(
+                    entry.central.device_coordinator.delete_devices, interface_id=interface_id, addresses=valid
                 ),
-                name=f"deleteDevices-{interface_id}",
             )
 
     async def error(
         self,
-        interface_id: str,
+        callback_id: str,
         error_code: str,
         msg: str,
         /,
     ) -> None:
         """Handle error notification from backend."""
-        try:
-            raise RuntimeError(str(msg))
-        except RuntimeError as err:
-            log_boundary_error(
-                logger=_LOGGER,
-                boundary="rpc-server",
-                action="error",
-                err=err,
-                level=logging.WARNING,
-                log_context={"interface_id": interface_id, "error_code": int(error_code)},
-            )
-        _LOGGER.error(
-            i18n.tr(
+        if (resolved := self._resolve(callback_id=callback_id)) is None:
+            return
+        _, interface_id = resolved
+        self._peer_logger.log(
+            kind=f"error-{interface_id}",
+            message=i18n.tr(
                 key="log.central.rpc_server.error",
                 interface_id=interface_id,
-                error_code=int(error_code),
-                msg=str(msg),
-            )
+                error_code=_peer_text(value=error_code),
+                msg=_peer_text(value=msg, limit=200),
+            ),
+            level=logging.ERROR,
         )
         self._publish_system_event(interface_id=interface_id, system_event=SystemEventType.ERROR)
 
     async def event(
         self,
-        interface_id: str,
+        callback_id: str,
         channel_address: str,
         parameter: str,
         value: Any,
         /,
     ) -> None:
         """Handle data point event from backend."""
-        if entry := self._get_central_entry(interface_id=interface_id):
-            # Fire-and-forget: schedule task and return immediately
-            self._create_background_task(
-                entry.central.event_coordinator.data_point_event(
-                    interface_id=interface_id,
-                    channel_address=channel_address,
-                    parameter=parameter,
-                    value=value,
-                ),
-                name=f"event-{interface_id}-{channel_address}-{parameter}",
-            )
-        else:
-            _LOGGER.debug(
-                "EVENT: No central found for interface_id=%s, channel=%s, param=%s",
-                interface_id,
-                channel_address,
-                parameter,
-            )
+        if (resolved := self._resolve(callback_id=callback_id)) is None:
+            return
+        entry, interface_id = resolved
+        if parameter == Parameter.PONG and isinstance(value, str):
+            # The value is the id given to ping()
+            caller_id, separator, token = value.partition("#")
+            if separator and caller_id == callback_id:
+                value = f"{interface_id}#{token}"
+        # Fire-and-forget: schedule task and return immediately
+        self._create_background_task(
+            partial(
+                entry.central.event_coordinator.data_point_event,
+                interface_id=interface_id,
+                channel_address=channel_address,
+                parameter=parameter,
+                value=value,
+            ),
+            name=f"event-{interface_id}-{_peer_text(value=channel_address)}-{_peer_text(value=parameter)}",
+        )
 
     async def listDevices(
         self,
-        interface_id: str,
+        callback_id: str,
         /,
     ) -> list[dict[str, Any]]:
         """Return existing devices to the backend."""
         # No normalization needed here - data is already normalized in cache
-        if entry := self._get_central_entry(interface_id=interface_id):
-            return [
-                dict(device_description)
-                for device_description in entry.central.device_coordinator.list_devices(interface_id=interface_id)
-            ]
-        return []
+        if (resolved := self._resolve(callback_id=callback_id)) is None:
+            return []
+        entry, interface_id = resolved
+        return [
+            dict(device_description)
+            for device_description in entry.central.device_coordinator.list_devices(interface_id=interface_id)
+        ]
 
     async def newDevices(
         self,
-        interface_id: str,
+        callback_id: str,
         device_descriptions: list[dict[str, Any]],
         /,
     ) -> None:
         """Handle new devices from backend (normalized)."""
-        if entry := self._get_central_entry(interface_id=interface_id):
-            # Normalize at callback entry point
-            normalized = tuple(normalize_device_description(device_description=desc) for desc in device_descriptions)
-            # Fire-and-forget: schedule task and return immediately
-            self._create_background_task(
-                entry.central.device_coordinator.add_new_devices(
-                    interface_id=interface_id,
-                    device_descriptions=normalized,
-                ),
-                name=f"newDevices-{interface_id}",
+        if (resolved := self._resolve(callback_id=callback_id)) is None:
+            return
+        entry, interface_id = resolved
+        valid = set(
+            self._get_valid_addresses(
+                method="newDevices",
+                interface_id=interface_id,
+                addresses=[desc.get("ADDRESS") for desc in device_descriptions],
             )
+        )
+        # Normalize at callback entry point
+        normalized = tuple(
+            normalize_device_description(device_description=desc)
+            for desc in device_descriptions
+            if desc.get("ADDRESS") in valid
+        )
+        self._start_device_task(
+            interface_id=interface_id,
+            key=None,
+            target=partial(
+                entry.central.device_coordinator.add_new_devices,
+                interface_id=interface_id,
+                device_descriptions=normalized,
+            ),
+        )
 
     async def readdedDevice(
         self,
-        interface_id: str,
+        callback_id: str,
         addresses: list[str],
         /,
     ) -> None:
@@ -356,26 +508,27 @@ class AsyncRPCFunctions:
         mode is active. The device parameters may have changed, so we refresh
         the device data.
         """
-        _LOGGER.debug(
-            "READDEDDEVICES: interface_id = %s, addresses = %s",
-            interface_id,
-            str(addresses),
-        )
+        if (resolved := self._resolve(callback_id=callback_id)) is None:
+            return
+        entry, interface_id = resolved
+        valid = self._get_valid_addresses(method="readdedDevice", interface_id=interface_id, addresses=addresses)
+        _LOGGER.debug("READDEDDEVICES: interface_id = %s, addresses = %s", interface_id, valid)
 
         # Filter to device addresses only (exclude channel addresses)
-        if (entry := self._get_central_entry(interface_id=interface_id)) and (
-            device_addresses := tuple(addr for addr in addresses if ":" not in addr)
-        ):
-            self._create_background_task(
-                entry.central.device_coordinator.readd_device(
-                    interface_id=interface_id, device_addresses=device_addresses
+        if device_addresses := tuple(addr for addr in valid if ADDRESS_SEPARATOR not in addr):
+            self._start_device_task(
+                interface_id=interface_id,
+                key=("readdedDevice", device_addresses),
+                target=partial(
+                    entry.central.device_coordinator.readd_device,
+                    interface_id=interface_id,
+                    device_addresses=device_addresses,
                 ),
-                name=f"readdedDevice-{interface_id}",
             )
 
     async def replaceDevice(
         self,
-        interface_id: str,
+        callback_id: str,
         old_device_address: str,
         new_device_address: str,
         /,
@@ -387,26 +540,35 @@ class AsyncRPCFunctions:
         CCU's "Replace device" function. The old device is removed and the new
         device is created with fresh descriptions.
         """
+        if (resolved := self._resolve(callback_id=callback_id)) is None:
+            return
+        entry, interface_id = resolved
+        addresses = (old_device_address, new_device_address)
+        if (
+            self._get_valid_addresses(method="replaceDevice", interface_id=interface_id, addresses=addresses)
+            != addresses
+        ):
+            return
         _LOGGER.debug(
             "REPLACEDEVICE: interface_id = %s, oldDeviceAddress = %s, newDeviceAddress = %s",
             interface_id,
             old_device_address,
             new_device_address,
         )
-
-        if entry := self._get_central_entry(interface_id=interface_id):
-            self._create_background_task(
-                entry.central.device_coordinator.replace_device(
-                    interface_id=interface_id,
-                    old_device_address=old_device_address,
-                    new_device_address=new_device_address,
-                ),
-                name=f"replaceDevice-{interface_id}-{old_device_address}-{new_device_address}",
-            )
+        self._start_device_task(
+            interface_id=interface_id,
+            key=("replaceDevice", *addresses),
+            target=partial(
+                entry.central.device_coordinator.replace_device,
+                interface_id=interface_id,
+                old_device_address=old_device_address,
+                new_device_address=new_device_address,
+            ),
+        )
 
     async def updateDevice(
         self,
-        interface_id: str,
+        callback_id: str,
         address: str,
         hint: int,
         /,
@@ -418,67 +580,118 @@ class AsyncRPCFunctions:
         and reloading of device/paramset descriptions. When hint=1 (link partner
         change), it refreshes the link peer information for all channels.
         """
-        _LOGGER.debug(
-            "UPDATEDEVICE: interface_id = %s, address = %s, hint = %s",
-            interface_id,
-            address,
-            str(hint),
-        )
+        if (resolved := self._resolve(callback_id=callback_id)) is None:
+            return
+        entry, interface_id = resolved
+        if not self._get_valid_addresses(method="updateDevice", interface_id=interface_id, addresses=(address,)):
+            return
+        _LOGGER.debug("UPDATEDEVICE: interface_id = %s, address = %s, hint = %r", interface_id, address, hint)
 
-        if entry := self._get_central_entry(interface_id=interface_id):
-            device_address = get_device_address(address=address)
-            if hint == UpdateDeviceHint.FIRMWARE:
-                # Firmware update: invalidate cache and reload device
-                self._create_background_task(
-                    entry.central.device_coordinator.update_device(
-                        interface_id=interface_id, device_address=device_address
-                    ),
-                    name=f"updateDevice-firmware-{interface_id}-{device_address}",
-                )
-            elif hint == UpdateDeviceHint.LINKS:
-                # Link partner change: refresh link peer information
-                self._create_background_task(
-                    entry.central.device_coordinator.refresh_device_link_peers(device_address=device_address),
-                    name=f"updateDevice-links-{interface_id}-{device_address}",
-                )
+        device_address = get_device_address(address=address)
+        if hint == UpdateDeviceHint.FIRMWARE:
+            # Firmware update: invalidate cache and reload device
+            self._start_device_task(
+                interface_id=interface_id,
+                key=("updateDevice-firmware", device_address),
+                target=partial(
+                    entry.central.device_coordinator.update_device,
+                    interface_id=interface_id,
+                    device_address=device_address,
+                ),
+            )
+        elif hint == UpdateDeviceHint.LINKS:
+            # Link partner change: refresh link peer information
+            self._start_device_task(
+                interface_id=interface_id,
+                key=("updateDevice-links", device_address),
+                target=partial(
+                    entry.central.device_coordinator.refresh_device_link_peers, device_address=device_address
+                ),
+            )
 
-    def _create_background_task(self, coro: Any, /, *, name: str) -> None:
+    def _create_background_task(self, target: Callable[[], Any], /, *, name: str) -> None:
         """Create a background task and track it to prevent garbage collection."""
         if len(self._background_tasks) >= MAX_RPC_BACKGROUND_TASKS:
-            _LOGGER.warning(
-                i18n.tr(
-                    key="log.central.rpc_server.background_task_limit_reached",
-                    limit=MAX_RPC_BACKGROUND_TASKS,
-                    task_name=name,
-                )
-            )
+            self._log_limit_reached(kind="background_tasks", limit=MAX_RPC_BACKGROUND_TASKS, name=name)
             return
-        task: asyncio.Task[None] = asyncio.create_task(coro, name=name)
+        task: asyncio.Task[None] = asyncio.create_task(target(), name=name)
         self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
         task.add_done_callback(self._on_background_task_done)
 
-    def _get_central_entry(self, *, interface_id: str) -> _AsyncCentralEntry | None:
-        """Return central entry by interface_id."""
-        return self._rpc_server.get_central_entry(interface_id=interface_id)
+    def _get_valid_addresses(
+        self, *, method: str, interface_id: str, addresses: list[Any] | tuple[Any, ...]
+    ) -> tuple[str, ...]:
+        """Return the entries that have the form of a device or channel address."""
+        valid = tuple(addr for addr in addresses if isinstance(addr, str) and _ADDRESS_PATTERN.fullmatch(addr))
+        if (count := len(addresses) - len(valid)) > 0:
+            self._peer_logger.log(
+                kind=f"invalid_addresses-{interface_id}",
+                message=i18n.tr(
+                    key="log.central.rpc_server.invalid_addresses",
+                    method_name=method,
+                    interface_id=interface_id,
+                    count=count,
+                ),
+            )
+        return valid
+
+    def _log_limit_reached(self, *, kind: str, limit: int, name: str) -> None:
+        """Log that a task was dropped."""
+        self._peer_logger.log(
+            kind=kind,
+            message=i18n.tr(
+                key="log.central.rpc_server.background_task_limit_reached",
+                limit=limit,
+                task_name=name,
+            ),
+        )
 
     def _on_background_task_done(self, task: asyncio.Task[None]) -> None:
         """Handle background task completion and log any errors."""
-        self._background_tasks.discard(task)
         if task.cancelled():
             return
         if exc := task.exception():
-            _LOGGER.warning(
-                i18n.tr(
+            self._peer_logger.log(
+                kind="background_task_failed",
+                message=i18n.tr(
                     key="log.central.rpc_server.background_task_failed",
                     task_name=task.get_name(),
-                    error=exc,
-                )
+                    error=_peer_text(value=exc, limit=200),
+                ),
             )
 
     def _publish_system_event(self, *, interface_id: str, system_event: SystemEventType) -> None:
         """Publish a system event to the event coordinator."""
         if client := hmcl.get_client(interface_id=interface_id):
             client.central.event_coordinator.publish_system_event(system_event=system_event)
+
+    def _resolve(self, *, callback_id: str) -> tuple[_AsyncCentralEntry, str] | None:
+        """Return the central entry and the interface id for a callback id."""
+        return self._rpc_server.resolve_callback_id(callback_id=callback_id)
+
+    def _start_device_task(
+        self,
+        *,
+        interface_id: str,
+        key: tuple[Any, ...] | None,
+        target: Callable[[], Coroutine[Any, Any, None]],
+    ) -> None:
+        """Hand a device callback over to the queue of its interface."""
+        queue = self._device_task_queues.setdefault(interface_id, _DeviceTaskQueue())
+        method = key[0] if key is not None else "newDevices"
+        if key is not None and queue.is_waiting(key=key):
+            _LOGGER.debug("%s for %s is already waiting", method, interface_id)
+            return
+        name = f"{method}-{interface_id}"
+        if (task := queue.start(key=key, target=target, name=name)) is None:
+            self._log_limit_reached(
+                kind=f"device_tasks-{interface_id}",
+                limit=MAX_RPC_NEW_DEVICES_TASKS if key is None else MAX_RPC_DEVICE_TASKS,
+                name=name,
+            )
+            return
+        task.add_done_callback(self._on_background_task_done)
 
 
 class _AsyncCentralEntry:
@@ -530,12 +743,12 @@ class AsyncXmlRpcServer:
 
         # Register RPC functions
         self._rpc_functions: Final = AsyncRPCFunctions(rpc_server=self)
-        self._dispatcher.register_instance(instance=self._rpc_functions)
+        self._dispatcher.register_methods(instance=self._rpc_functions, names=_CALLBACK_METHODS)
         self._dispatcher.register_introspection_functions()
 
-        # Local counters for health endpoint (work without central)
-        self._request_count: int = 0
-        self._error_count: int = 0
+        self._peer_logger: Final = _RateLimitedLogger()
+        # Requests in progress by address of the peer
+        self._active_requests: Final[Counter[str | None]] = Counter()
 
         # Configure routes
         self._app.router.add_post("/", self._handle_request)
@@ -582,23 +795,6 @@ class AsyncXmlRpcServer:
         if central.name not in self._centrals:
             self._centrals[central.name] = _AsyncCentralEntry(central=central)
 
-    def get_central_entry(
-        self,
-        *,
-        interface_id: str,
-    ) -> _AsyncCentralEntry | None:
-        """Return central entry by interface_id."""
-        for entry in self._centrals.values():
-            if entry.central.client_coordinator.has_client(interface_id=interface_id):
-                return entry
-        _LOGGER.warning(
-            i18n.tr(
-                key="log.central.rpc_server.unknown_interface_id",
-                interface_id=interface_id,
-            )
-        )
-        return None
-
     def remove_central(
         self,
         *,
@@ -607,6 +803,25 @@ class AsyncXmlRpcServer:
         """Unregister a central unit."""
         if central.name in self._centrals:
             del self._centrals[central.name]
+
+    def resolve_callback_id(self, *, callback_id: str) -> tuple[_AsyncCentralEntry, str] | None:
+        """Return the central entry and the interface id for the id a callback carries."""
+        if isinstance(callback_id, str):
+            for entry in self._centrals.values():
+                if (
+                    interface_id := entry.central.cache_coordinator.callback_id_store.get_interface_id(
+                        callback_id=callback_id
+                    )
+                ) is not None and entry.central.client_coordinator.has_client(interface_id=interface_id):
+                    return entry, interface_id
+        self._peer_logger.log(
+            kind="unknown_interface_id",
+            message=i18n.tr(
+                key="log.central.rpc_server.unknown_interface_id",
+                interface_id=_peer_text(value=callback_id),
+            ),
+        )
+        return None
 
     async def start(self) -> None:
         """Start the HTTP server."""
@@ -620,6 +835,7 @@ class AsyncXmlRpcServer:
             self._runner = web.AppRunner(
                 self._app,
                 access_log=None,  # Disable access logging
+                keepalive_timeout=_KEEPALIVE_TIMEOUT,
             )
             await self._runner.setup()
 
@@ -694,20 +910,23 @@ class AsyncXmlRpcServer:
                 await self._runner.cleanup()
             self._runner = None
 
+    def _count_error(self) -> None:
+        """Emit the error counter metric (if central registered)."""
+        if event_bus := self._event_bus:
+            emit_counter(event_bus=event_bus, key=MetricKeys.rpc_server_error())
+
     async def _handle_health_check(
         self,
         request: web.Request,
     ) -> web.Response:
-        """Handle health check request."""
+        """
+        Handle health check request.
+
+        Anyone may ask, so the answer contains nothing about the centrals.
+        """
         health_data = {
             "status": "healthy" if self._started else "stopped",
             "started": self._started,
-            "centrals_count": len(self._centrals),
-            "centrals": list(self._centrals.keys()),
-            "active_background_tasks": self._rpc_functions.active_tasks_count,
-            "request_count": self._request_count,
-            "error_count": self._error_count,
-            "listen_address": f"{self._ip_addr}:{self._actual_port}",
         }
         return web.Response(
             body=compat.dumps(obj=health_data),
@@ -720,8 +939,10 @@ class AsyncXmlRpcServer:
         request: web.Request,
     ) -> web.Response:
         """Handle incoming XML-RPC request."""
+        if (refusal := self._refuse_request(request=request)) is not None:
+            return refusal
+
         start_time = time.perf_counter()
-        self._request_count += 1
 
         # Emit request counter metric (if central registered)
         if event_bus := self._event_bus:
@@ -732,33 +953,44 @@ class AsyncXmlRpcServer:
                 value=self._rpc_functions.active_tasks_count,
             )
 
+        self._active_requests[request.remote] += 1
         try:
-            body = await request.read()
+            async with asyncio.timeout(_BODY_TIMEOUT):
+                body = await request.read()
             response_xml = await self._dispatcher.dispatch(xml_data=body)
             return web.Response(
                 body=response_xml,
                 content_type="text/xml",
                 charset="utf-8",
             )
+        except web.HTTPException:
+            # e.g. the body is larger than client_max_size
+            self._count_error()
+            raise
+        except TimeoutError, ConnectionError, web.RequestPayloadError:
+            self._count_error()
+            return web.Response(status=408, text="Request body incomplete")
         except XmlRpcProtocolError as err:
-            self._error_count += 1
-            if event_bus := self._event_bus:
-                emit_counter(event_bus=event_bus, key=MetricKeys.rpc_server_error())
-            _LOGGER.warning(i18n.tr(key="log.central.rpc_server.protocol_error", error=err))
+            self._count_error()
+            self._peer_logger.log(
+                kind="protocol_error",
+                message=i18n.tr(key="log.central.rpc_server.protocol_error", error=err),
+            )
             return web.Response(
                 status=400,
                 text="XML-RPC protocol error",
             )
         except Exception:
-            self._error_count += 1
-            if event_bus := self._event_bus:
-                emit_counter(event_bus=event_bus, key=MetricKeys.rpc_server_error())
+            self._count_error()
             _LOGGER.exception(i18n.tr(key="log.central.rpc_server.unexpected_error"))
             return web.Response(
                 status=500,
                 text="Internal Server Error",
             )
         finally:
+            self._active_requests[request.remote] -= 1
+            if self._active_requests[request.remote] <= 0:
+                del self._active_requests[request.remote]
             # Emit latency metric
             if event_bus := self._event_bus:
                 duration_ms = (time.perf_counter() - start_time) * 1000
@@ -767,6 +999,25 @@ class AsyncXmlRpcServer:
                     key=MetricKeys.rpc_server_request_latency(),
                     duration_ms=duration_ms,
                 )
+
+    def _refuse_request(self, *, request: web.Request) -> web.Response | None:
+        """
+        Return the refusal of a request that does not come from a backend.
+
+        A browser adds Origin to a POST, and Sec-Fetch-Site where it regards the target as
+        secure. The Content-Type says nothing: HmIP-RF and VirtualDevices send none
+        (recordings in go-hmrpc, hmrpctest/golden).
+        """
+        if "Origin" in request.headers or "Sec-Fetch-Site" in request.headers:
+            return web.Response(status=403, text="Forbidden")
+        if request.headers.get("Content-Encoding", "identity").lower() != "identity":
+            return web.Response(status=415, text="Content-Encoding not supported")
+        if (
+            self._active_requests[request.remote] >= _MAX_REQUESTS_PER_PEER
+            or self._active_requests.total() >= _MAX_REQUESTS
+        ):
+            return web.Response(status=503, text="Too many requests")
+        return None
 
 
 async def create_async_xml_rpc_server(

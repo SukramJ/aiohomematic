@@ -38,7 +38,7 @@ from aiohomematic.async_support import Looper
 from aiohomematic.central.events import EventBus
 from aiohomematic.client._rpc_errors import RpcContext, map_xmlrpc_fault, sanitize_error_message
 from aiohomematic.client.circuit_breaker import CircuitBreaker, CircuitBreakerConfig
-from aiohomematic.const import ISO_8859_1
+from aiohomematic.const import ISO_8859_1, RPC_METHODS_WITH_CALLBACK_ID
 from aiohomematic.exceptions import (
     AuthFailure,
     BaseHomematicException,
@@ -442,7 +442,7 @@ class AioXmlRpcProxy(BaseRpcProxy, xmlrpc.client.ServerProxy):
                 issuer=self, iid=self._interface_id
             ):
                 args = _cleanup_args(*args)
-                _LOGGER.debug("XmlRPC.__ASYNC_REQUEST: %s", args)
+                _LOGGER.debug("XmlRPC.__ASYNC_REQUEST: %s", method if method in RPC_METHODS_WITH_CALLBACK_ID else args)
                 result = await asyncio.shield(
                     self._looper.async_add_executor_job(
                         # pylint: disable=protected-access

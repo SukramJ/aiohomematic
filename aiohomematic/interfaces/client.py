@@ -577,6 +577,9 @@ class ClientProtocol(
     async def reinit_proxy(self) -> ProxyInitState:
         """Reinit Proxy."""
 
+    async def release_callback_url(self) -> None:
+        """Remove the registration that the backend may still hold for the callback URL."""
+
     async def remove_link(self, *, sender_address: str, receiver_address: str) -> None:
         """Remove a link between two devices."""
 
@@ -995,8 +998,8 @@ class PingPongTrackerProtocol(Protocol):
         """Clear the cache."""
 
     @abstractmethod
-    def handle_received_pong(self, *, pong_token: str) -> None:
-        """Handle received pong token."""
+    def handle_received_pong(self, *, pong_token: str) -> bool:
+        """Handle received pong token. Return if it answers a ping of this client."""
 
     @abstractmethod
     def handle_send_ping(self, *, ping_token: str) -> None:

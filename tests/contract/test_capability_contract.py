@@ -141,6 +141,7 @@ class _FakeCentral:
 
         class _FakeCacheCoordinator:
             incident_store = _FakeIncidentStore()
+            callback_id_store = SimpleNamespace(get_callback_id=lambda *, interface_id: f"{interface_id}-suffix")
 
         self._cache_coordinator = _FakeCacheCoordinator()
 
@@ -917,9 +918,11 @@ class TestConnectionCheckCapabilityContract:
         assert call_kwargs.get("caller_id") is not None, (
             "caller_id MUST be set when ping_pong=True and is_initialized=True"
         )
-        # Verify the caller_id has the expected format (interface_id#timestamp)
+        # Verify the caller_id has the expected format (callback_id#token)
         caller_id = call_kwargs.get("caller_id")
-        assert caller_id.startswith("test-HmIP-RF#"), f"caller_id should start with interface_id#, got: {caller_id}"
+        assert caller_id.startswith("test-HmIP-RF-suffix#"), (
+            f"caller_id should start with callback_id#, got: {caller_id}"
+        )
 
     async def test_check_connection_skips_ping_pong_when_disabled(self) -> None:
         """CONTRACT: check_connection_availability() MUST NOT send ping when ping_pong=False."""

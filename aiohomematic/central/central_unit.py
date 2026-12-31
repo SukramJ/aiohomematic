@@ -644,6 +644,9 @@ class CentralUnit(
             self._rpc_callback_ip = ip_addr
             self._listen_ip_addr = self._config.listen_ip_addr or ip_addr
 
+        # The ids for the registration must be settled before the first init() and the first callback
+        await self._cache_coordinator.callback_id_store.ensure_ready()
+
         port_xml_rpc: int = (
             self._config.listen_port_xml_rpc
             or self._config.callback_port_xml_rpc

@@ -22,6 +22,7 @@ from typing import Final
 from aiohomematic.central.events import DeviceRemovedEvent
 from aiohomematic.central.events.internal import CacheInvalidatedEvent, DataFetchCompletedEvent, DataFetchOperation
 from aiohomematic.const import (
+    FILE_CALLBACK_ID,
     FILE_DEVICES,
     FILE_INCIDENTS,
     FILE_PARAMSETS,
@@ -48,6 +49,7 @@ from aiohomematic.property_decorators import DelegatedProperty
 from aiohomematic.store import CacheStatistics, StorageFactoryProtocol
 from aiohomematic.store.dynamic import CentralDataCache, DeviceDetailsCache
 from aiohomematic.store.persistent import (
+    CallbackIdStore,
     DeviceDescriptionRegistry,
     IncidentStore,
     ParamsetDescriptionRegistry,
@@ -86,6 +88,7 @@ class CacheCoordinator(SessionRecorderProviderProtocol, CacheProviderForMetricsP
     """Coordinator for all cache operations in the central unit."""
 
     __slots__ = (
+        "_callback_id_store",
         "_central_info",
         "_data_cache",
         "_device_descriptions_registry",
@@ -145,7 +148,16 @@ class CacheCoordinator(SessionRecorderProviderProtocol, CacheProviderForMetricsP
             sub_directory=SUB_DIRECTORY_CACHE,
         )
 
+        callback_id_storage = storage_factory.create_storage(
+            key=FILE_CALLBACK_ID,
+            sub_directory=SUB_DIRECTORY_CACHE,
+        )
+
         # Initialize all caches with protocol interfaces
+        self._callback_id_store: Final = CallbackIdStore(
+            storage=callback_id_storage,
+            config_provider=config_provider,
+        )
         self._data_cache: Final = CentralDataCache(
             device_provider=device_provider,
             client_provider=client_provider,
@@ -202,6 +214,7 @@ class CacheCoordinator(SessionRecorderProviderProtocol, CacheProviderForMetricsP
             )
         )
 
+    callback_id_store: Final = DelegatedProperty[CallbackIdStore](path="_callback_id_store")
     data_cache: Final = DelegatedProperty[CentralDataCache](path="_data_cache")
     data_cache_size: Final = DelegatedProperty[int](path="_data_cache.size")
     data_cache_statistics: Final = DelegatedProperty[CacheStatistics](path="_data_cache.statistics")

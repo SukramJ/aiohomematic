@@ -60,6 +60,9 @@ Example Usage
 
 """
 
+from collections.abc import Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 import logging
@@ -79,6 +82,28 @@ if TYPE_CHECKING:
 
 
 _LOGGER: Final = logging.getLogger(__name__)
+
+_critical_call: ContextVar[bool] = ContextVar("critical_call", default=False)
+
+
+@contextmanager
+def critical_call(*, active: bool = True) -> Generator[None]:
+    """
+    Mark the calls of this block as critical.
+
+    A critical call (e.g. a lock or a stop command) is sent although the circuit is open or a
+    connection issue is known. It serves as a probe: its success starts the recovery of the circuit.
+    """
+    token = _critical_call.set(active)
+    try:
+        yield
+    finally:
+        _critical_call.reset(token)
+
+
+def is_critical_call() -> bool:
+    """Return if the current call is marked as critical."""
+    return _critical_call.get()
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +143,7 @@ class CircuitBreaker:
         issuer: Any = None,
         event_bus: EventBus | None = None,
         incident_recorder: IncidentRecorderProtocol | None = None,
+        incident_source: str | None = None,
         task_scheduler: TaskSchedulerProtocol,
     ) -> None:
         """
@@ -131,6 +157,7 @@ class CircuitBreaker:
             issuer: Optional issuer object for CentralConnectionState
             event_bus: Optional EventBus for emitting events (metrics and health records)
             incident_recorder: Optional IncidentRecorderProtocol for recording diagnostic incidents
+            incident_source: Name used in incidents in place of interface_id, e.g. if that is an address
             task_scheduler: TaskSchedulerProtocol for scheduling async incident recording
 
         """
@@ -140,6 +167,7 @@ class CircuitBreaker:
         self._issuer: Final = issuer
         self._event_bus: Final = event_bus
         self._incident_recorder: Final = incident_recorder
+        self._incident_source: Final = incident_source or interface_id
         self._task_scheduler: Final = task_scheduler
 
         self._state: CircuitState = CircuitState.CLOSED
@@ -202,17 +230,21 @@ class CircuitBreaker:
         """Record a rejected request (circuit is open)."""
         self._emit_counter(metric="rejection")
 
-    def record_success(self) -> None:
+    def record_success(self, *, probe: bool = False) -> None:
         """
         Record a successful request.
 
         In CLOSED state: resets failure count.
         In HALF_OPEN state: increments success count and may close circuit.
+        In OPEN state: a probe moves the circuit to HALF_OPEN and counts there.
 
         Note: Success is not emitted as an event (high frequency, low signal).
         Use total_requests property for request counting.
         """
         self._total_requests += 1
+
+        if probe and self._state == CircuitState.OPEN:
+            self._transition_to(new_state=CircuitState.HALF_OPEN)
 
         if self._state == CircuitState.CLOSED:
             self._failure_count = 0
@@ -315,7 +347,7 @@ class CircuitBreaker:
             return
 
         # Capture values for the async closure
-        interface_id = self._interface_id
+        interface_id = self._incident_source
         success_count = self._success_count
         success_threshold = self._config.success_threshold
 
@@ -350,7 +382,7 @@ class CircuitBreaker:
             return
 
         # Capture values for the async closure
-        interface_id = self._interface_id
+        interface_id = self._incident_source
         failure_count = self._failure_count
         failure_threshold = self._config.failure_threshold
         recovery_timeout = self._config.recovery_timeout

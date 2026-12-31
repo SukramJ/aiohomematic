@@ -27,8 +27,11 @@ from contextlib import suppress
 from enum import Enum, IntEnum, StrEnum, unique
 import errno
 import http.client
+import io
 import logging
+import socket
 from ssl import SSLContext, SSLError
+import time
 from typing import Any, Final
 from xml.parsers.expat import ExpatError
 import xmlrpc.client
@@ -37,8 +40,14 @@ from aiohomematic import central as hmcu, i18n
 from aiohomematic.async_support import Looper
 from aiohomematic.central.events import EventBus
 from aiohomematic.client._rpc_errors import RpcContext, map_xmlrpc_fault, sanitize_error_message
-from aiohomematic.client.circuit_breaker import CircuitBreaker, CircuitBreakerConfig
-from aiohomematic.const import ISO_8859_1
+from aiohomematic.client.circuit_breaker import CircuitBreaker, CircuitBreakerConfig, is_critical_call
+from aiohomematic.const import (
+    ISO_8859_1,
+    MAX_XML_RPC_RESPONSE_SIZE,
+    XML_RPC_STOP_TIMEOUT,
+    XML_RPC_TOTAL_TIMEOUT_FACTOR,
+    ParamsetKey,
+)
 from aiohomematic.exceptions import (
     AuthFailure,
     BaseHomematicException,
@@ -51,7 +60,7 @@ from aiohomematic.interfaces import IncidentRecorderProtocol
 from aiohomematic.property_decorators import DelegatedProperty
 from aiohomematic.store.persistent import SessionRecorder
 from aiohomematic.store.types import IncidentSeverity, IncidentType
-from aiohomematic.support import extract_exc_args, get_tls_context, log_boundary_error
+from aiohomematic.support import extract_exc_args, get_tls_context, limit_log_text, log_boundary_error
 from aiohomematic.type_aliases import CallableAny
 
 _LOGGER: Final = logging.getLogger(__name__)
@@ -59,6 +68,11 @@ _LOGGER: Final = logging.getLogger(__name__)
 _CONTEXT: Final = "context"
 _TLS: Final = "tls"
 _VERIFY_TLS: Final = "verify_tls"
+
+_READ_CHUNK_SIZE: Final = 64 * 1024
+
+# Stands in the debug log for a value that is written.
+_MASKED: Final = "********"
 
 
 @unique
@@ -69,6 +83,9 @@ class _RpcMethod(StrEnum):
     HOMEGEAR_INIT = "clientServerInitialized"
     INIT = "init"
     PING = "ping"
+    PUT_PARAMSET = "putParamset"
+    SET_METADATA = "setMetadata"
+    SET_VALUE = "setValue"
     SYSTEM_LIST_METHODS = "system.listMethods"
 
 
@@ -146,7 +163,104 @@ _EXPECTED_XMLRPC_FAULT_CODES: Final[frozenset[int]] = frozenset(
 )
 
 
-class _TimeoutTransport(xmlrpc.client.Transport):
+class _DeadlineReader(io.RawIOBase):
+    """Read from the socket of a call until the total time or the size limit of the call is reached."""
+
+    def __init__(self, *, sock: socket.socket, timeout: float, deadline: float) -> None:
+        """Initialize the reader."""
+        super().__init__()
+        self._sock: Final = sock
+        self._raw: Final = sock.makefile("rb", buffering=0)
+        self._timeout: Final = timeout
+        self._deadline: Final = deadline
+        self._size: int = 0
+
+    def close(self) -> None:
+        """Close the reader and its reference to the socket."""
+        self._raw.close()
+        super().close()
+
+    def readable(self) -> bool:
+        """Return that the stream can be read."""
+        return True
+
+    def readinto(self, buffer: Any) -> int | None:  # kwonly: disable
+        """Read into the buffer, waiting no longer than the rest of the total time."""
+        if (remaining := self._deadline - time.monotonic()) <= 0:
+            raise TimeoutError("total time of the call exceeded")  # i18n-exc: ignore
+        self._sock.settimeout(min(self._timeout, remaining))
+        count = self._raw.readinto(buffer)
+        self._size += count or 0
+        if self._size > MAX_XML_RPC_RESPONSE_SIZE:
+            raise _ResponseTooLargeError(f"answer larger than {MAX_XML_RPC_RESPONSE_SIZE} bytes")  # i18n-exc: ignore
+        return count
+
+
+class _ResponseTooLargeError(Exception):
+    """Raised if an answer exceeds the size limit."""
+
+
+class _LimitedTransportMixin(xmlrpc.client.Transport):
+    """
+    Limit an XML-RPC call in time and size.
+
+    The timeout of a socket restarts with every byte that arrives. It bounds a silent peer, the total
+    time bounds one that sends slowly. The size is counted on the wire and after decompression.
+    """
+
+    _timeout: float | None
+
+    def make_connection(  # kwonly: disable
+        self, host: tuple[str, dict[str, str]] | str
+    ) -> http.client.HTTPConnection:
+        """Create or reuse a connection, with the timeout for connecting and sending."""
+        conn = super().make_connection(host)
+        if self._timeout is not None:
+            conn.timeout = self._timeout
+            if conn.sock is not None:
+                # The last answer on this connection left the rest of its total time here.
+                conn.sock.settimeout(self._timeout)
+        return conn
+
+    def parse_response(self, response: Any) -> Any:  # kwonly: disable
+        """Parse the answer, up to the size limit."""
+        stream = xmlrpc.client.GzipDecodedResponse(response) if _is_gzip(response=response) else response
+        parser, unmarshaller = self.getparser()
+        size = 0
+        try:
+            while data := stream.read(_READ_CHUNK_SIZE):
+                if (size := size + len(data)) > MAX_XML_RPC_RESPONSE_SIZE:
+                    msg = f"answer larger than {MAX_XML_RPC_RESPONSE_SIZE} bytes"
+                    raise _ResponseTooLargeError(msg)  # i18n-exc: ignore
+                parser.feed(data)
+        finally:
+            if stream is not response:
+                stream.close()
+        parser.close()
+        return unmarshaller.close()
+
+    def send_request(  # kwonly: disable
+        self, host: Any, handler: str, request_body: Any, debug: bool
+    ) -> http.client.HTTPConnection:
+        """Send the request and start the total time of its answer."""
+        conn = super().send_request(host, handler, request_body, debug)
+        if (timeout := self._timeout) is not None:
+            deadline = time.monotonic() + timeout * XML_RPC_TOTAL_TIMEOUT_FACTOR
+
+            def create_response(  # kwonly: disable
+                sock: socket.socket, *args: Any, **kwargs: Any
+            ) -> http.client.HTTPResponse:
+                """Create the response on top of the limited reader."""
+                response = http.client.HTTPResponse(sock, *args, **kwargs)
+                response.fp.close()
+                response.fp = io.BufferedReader(_DeadlineReader(sock=sock, timeout=timeout, deadline=deadline))
+                return response
+
+            conn.response_class = create_response  # type: ignore[assignment]
+        return conn
+
+
+class _TimeoutTransport(_LimitedTransportMixin):
     """HTTP Transport with configurable socket timeout and extra headers."""
 
     def __init__(
@@ -159,17 +273,8 @@ class _TimeoutTransport(xmlrpc.client.Transport):
         super().__init__(headers=headers or [])
         self._timeout = timeout
 
-    def make_connection(  # kwonly: disable
-        self, host: tuple[str, dict[str, str]] | str
-    ) -> http.client.HTTPConnection:
-        """Create HTTP connection with timeout."""
-        conn = super().make_connection(host)
-        if self._timeout is not None:
-            conn.timeout = self._timeout
-        return conn
 
-
-class _TimeoutSafeTransport(xmlrpc.client.SafeTransport):
+class _TimeoutSafeTransport(_LimitedTransportMixin, xmlrpc.client.SafeTransport):  # type: ignore[misc]
     """HTTPS Transport with configurable socket timeout and extra headers."""
 
     def __init__(
@@ -183,14 +288,10 @@ class _TimeoutSafeTransport(xmlrpc.client.SafeTransport):
         super().__init__(context=context, headers=headers or [])
         self._timeout = timeout
 
-    def make_connection(  # kwonly: disable
-        self, host: tuple[str, dict[str, str]] | str
-    ) -> http.client.HTTPSConnection:
-        """Create HTTPS connection with timeout."""
-        conn = super().make_connection(host)
-        if self._timeout is not None:
-            conn.timeout = self._timeout
-        return conn
+
+def _is_gzip(*, response: Any) -> bool:
+    """Return if the body of the response is compressed."""
+    return bool(response.getheader("Content-Encoding", "") == "gzip")
 
 
 # noinspection PyProtectedMember,PyUnresolvedReferences
@@ -264,10 +365,10 @@ class BaseRpcProxy(ABC):
         """Initialize the rpc proxy."""
 
     async def stop(self) -> None:
-        """Stop depending services."""
-        await self._looper.block_till_done()
+        """Stop depending services. A call that is still running ends with its own time limit."""
+        await self._looper.block_till_done(wait_time=XML_RPC_STOP_TIMEOUT)
         if self._proxy_executor:
-            self._proxy_executor.shutdown()
+            self._proxy_executor.shutdown(wait=False, cancel_futures=True)
 
     @abstractmethod
     async def _async_request(self, *args, **kwargs):  # type: ignore[no-untyped-def]
@@ -379,7 +480,8 @@ class AioXmlRpcProxy(BaseRpcProxy, xmlrpc.client.ServerProxy):
             session_recorder: Optional session recorder.
             event_bus: Optional event bus.
             incident_recorder: Optional incident recorder.
-            timeout: Socket timeout in seconds for HTTP connections. If None, uses Python's default (no timeout).
+            timeout: Timeout in seconds of a single socket operation. The answer to a call may take
+                XML_RPC_TOTAL_TIMEOUT_FACTOR times as long in total. If None, there is no limit.
 
         """
         super().__init__(
@@ -398,15 +500,14 @@ class AioXmlRpcProxy(BaseRpcProxy, xmlrpc.client.ServerProxy):
         # ServerProxy doesn't accept timeout directly - it must be set on the transport
         # IMPORTANT: When using a custom transport, headers must be passed to the transport
         # directly, as ServerProxy won't add them to an existing transport.
-        transport: xmlrpc.client.Transport | None = None
-        if timeout is not None or tls:
-            if tls:
-                # Use HTTPS transport with timeout, SSL context, and auth headers
-                ssl_context = self._kwargs.get(_CONTEXT)
-                transport = _TimeoutSafeTransport(timeout=timeout, context=ssl_context, headers=headers)
-            else:
-                # Use HTTP transport with timeout and auth headers
-                transport = _TimeoutTransport(timeout=timeout, headers=headers)
+        transport: xmlrpc.client.Transport
+        if tls:
+            # Use HTTPS transport with timeout, SSL context, and auth headers
+            ssl_context = self._kwargs.get(_CONTEXT)
+            transport = _TimeoutSafeTransport(timeout=timeout, context=ssl_context, headers=headers)
+        else:
+            # Use HTTP transport with timeout and auth headers
+            transport = _TimeoutTransport(timeout=timeout, headers=headers)
 
         xmlrpc.client.ServerProxy.__init__(
             self,
@@ -431,31 +532,36 @@ class AioXmlRpcProxy(BaseRpcProxy, xmlrpc.client.ServerProxy):
             if self._supported_methods and method not in self._supported_methods:
                 raise UnsupportedException(i18n.tr(key="exception.client.xmlrpc.method_unsupported", method=method))
 
-            # Check circuit breaker state (allow recovery commands through)
-            if method not in _CIRCUIT_BREAKER_BYPASS_METHODS and not self._circuit_breaker.is_available:
+            # Check circuit breaker state (allow recovery and critical commands through)
+            is_critical = is_critical_call()
+            is_bypass = is_critical or method in _CIRCUIT_BREAKER_BYPASS_METHODS
+            if not self._circuit_breaker.is_available and not is_bypass:
                 self._circuit_breaker.record_rejection()
                 raise CircuitBreakerOpenException(
                     i18n.tr(key="exception.client.xmlrpc.circuit_open", interface_id=self._interface_id)
                 )
 
-            if method in _CIRCUIT_BREAKER_BYPASS_METHODS or not self._connection_state.is_issue(
-                issuer=self, iid=self._interface_id
-            ):
+            if is_bypass or not self._connection_state.is_issue(issuer=self, iid=self._interface_id):
                 args = _cleanup_args(*args)
-                _LOGGER.debug("XmlRPC.__ASYNC_REQUEST: %s", args)
-                result = await asyncio.shield(
-                    self._looper.async_add_executor_job(
-                        # pylint: disable=protected-access
-                        parent._ServerProxy__request,  # type: ignore[attr-defined]
-                        self,
-                        *args,
-                        name="xmp_rpc_proxy",
-                        executor=self._proxy_executor,
-                    )
+                if _LOGGER.isEnabledFor(logging.DEBUG):
+                    _LOGGER.debug("XmlRPC.__ASYNC_REQUEST: %s", _get_loggable_args(args=args))
+                job = self._looper.async_add_executor_job(
+                    # pylint: disable=protected-access
+                    parent._ServerProxy__request,  # type: ignore[attr-defined]
+                    self,
+                    *args,
+                    name="xmp_rpc_proxy",
+                    executor=self._proxy_executor,
                 )
+                try:
+                    result = await asyncio.shield(job)
+                except asyncio.CancelledError:
+                    # Drops a call that still waits for the worker. A running one is not interrupted.
+                    job.cancel()
+                    raise
                 self._record_session(method=method, params=args[1], response=result)
                 self._connection_state.remove_issue(issuer=self, iid=self._interface_id)
-                self._circuit_breaker.record_success()
+                self._circuit_breaker.record_success(probe=is_critical)
                 return result
             raise NoConnectionException(
                 i18n.tr(key="exception.client.xmlrpc.no_connection", interface_id=self._interface_id)
@@ -544,21 +650,22 @@ class AioXmlRpcProxy(BaseRpcProxy, xmlrpc.client.ServerProxy):
             )
             raise ClientException(terr) from terr
         except xmlrpc.client.ProtocolError as perr:
+            # A known issue avoids a further incident only; the call has failed in both cases.
             if not self._connection_state.is_issue(issuer=self, iid=self._interface_id):
                 self._record_rpc_error_incident(
                     method=str(args[0]),
                     error_type="ProtocolError",
                     error_message=perr.errmsg,
                 )
-                if perr.errmsg == "Unauthorized":
-                    raise AuthFailure(perr) from perr
-                raise NoConnectionException(
-                    i18n.tr(
-                        key="exception.client.xmlrpc.no_connection_with_reason",
-                        context=str(self.log_context),
-                        reason=perr.errmsg,
-                    )
-                ) from perr
+            if perr.errcode == http.HTTPStatus.UNAUTHORIZED:
+                raise AuthFailure(perr) from perr
+            raise NoConnectionException(
+                i18n.tr(
+                    key="exception.client.xmlrpc.no_connection_with_reason",
+                    context=str(self.log_context),
+                    reason=limit_log_text(text=perr.errmsg),
+                )
+            ) from perr
         except http.client.ImproperConnectionState as icserr:
             # HTTP connection state errors (ResponseNotReady, CannotSendRequest, etc.)
             # These indicate the connection is in an inconsistent state and should be retried
@@ -693,6 +800,23 @@ class NullRpcProxy(BaseRpcProxy):
             )
 
         return _raise
+
+
+def _get_loggable_args(*, args: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Return the arguments for the debug log, without texts that are written and values of a configuration."""
+    method, params = args[0], args[1]
+    if method in (_RpcMethod.SET_VALUE, _RpcMethod.SET_METADATA) and len(params) > 2:
+        return (method, (*params[:2], _mask_text(value=params[2]), *params[3:]))
+    if method == _RpcMethod.PUT_PARAMSET and len(params) > 2 and isinstance(params[2], Mapping):
+        is_values = params[1] == ParamsetKey.VALUES
+        values = {name: _mask_text(value=value) if is_values else _MASKED for name, value in params[2].items()}
+        return (method, (*params[:2], values, *params[3:]))
+    return args
+
+
+def _mask_text(*, value: Any) -> Any:
+    """Return a number or a bool as it is, and a mask for everything else."""
+    return value if isinstance(value, int | float) else _MASKED
 
 
 def _cleanup_args(*args: Any) -> Any:

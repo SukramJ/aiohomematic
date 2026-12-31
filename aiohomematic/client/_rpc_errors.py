@@ -21,10 +21,11 @@ Key types and functions
 from asyncio import TimeoutError as AsyncTimeoutError
 from collections.abc import Mapping
 from dataclasses import dataclass
+from ipaddress import IPv6Address
 import re
 from typing import Any, Final
 
-from aiohomematic.const import FailureReason
+from aiohomematic.const import MAX_LOG_TEXT_LENGTH, FailureReason
 from aiohomematic.exceptions import (
     AuthFailure,
     CircuitBreakerOpenException,
@@ -32,21 +33,59 @@ from aiohomematic.exceptions import (
     InternalBackendException,
     NoConnectionException,
 )
+from aiohomematic.support import limit_log_text
+
+# Method and error code with which the CCU refuses a login ("invalid credentials or too many sessions").
+_LOGIN_METHOD: Final = "Session.login"
+_LOGIN_REFUSED_CODE: Final = 501
+
+# Longest text that is searched for sensitive information; the result is shorter.
+_MAX_SANITIZE_LENGTH: Final = 4 * MAX_LOG_TEXT_LENGTH
+
+# A value in quotes, with escaped quotes inside, or everything up to the next separator.
+_QUOTED_OR_BARE: Final = r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;&}\])]+)"""
+
+# Candidates for an IPv6 address; ipaddress decides.
+_IPV6_CANDIDATE_PATTERN: Final = re.compile(r"(?<![\w:.])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?![\w:])", re.IGNORECASE)
 
 # Patterns that may contain sensitive information
 _SENSITIVE_PATTERNS: Final[tuple[tuple[str, str], ...]] = (
     # IP addresses (IPv4)
     (r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", "<ip-redacted>"),
+    # Host of a URL and of a connection error, also without a domain
+    (r"(?<=://)[^/\s:'\"<]+", "<host-redacted>"),
+    (r"(?<=\bto host )[^\s:'\"<]+", "<host-redacted>"),
+    # SGTIN of a device, with or without dashes
+    (r"\b(?:[0-9A-F]{4}-?){5}[0-9A-F]{4}\b", "<sgtin-redacted>"),
     # Hostnames with domains
     (r"\b[a-zA-Z0-9][-a-zA-Z0-9]*(\.[a-zA-Z0-9][-a-zA-Z0-9]*)+\b", "<host-redacted>"),
     # Session IDs (common patterns)
-    (r"['\"]?session[_-]?id['\"]?\s*[:=]\s*['\"]?[\w-]+['\"]?", "session_id=<redacted>"),
+    (rf"['\"]?_?session[_-]?id_?['\"]?\s*[:=]\s*{_QUOTED_OR_BARE}", "session_id=<redacted>"),
+    (r"\bsid['\"]?\s*[:=]\s*['\"]?@?[^@&\s'\",)]+@?['\"]?", "sid=<redacted>"),
     # Passwords in URLs or params
-    (r"['\"]?password['\"]?\s*[:=]\s*['\"][^'\"]*['\"]", "password=<redacted>"),
-    (r"['\"]?passwd['\"]?\s*[:=]\s*['\"][^'\"]*['\"]", "passwd=<redacted>"),
+    (rf"['\"]?password['\"]?\s*[:=]\s*{_QUOTED_OR_BARE}", "password=<redacted>"),
+    (rf"['\"]?passwd['\"]?\s*[:=]\s*{_QUOTED_OR_BARE}", "passwd=<redacted>"),
     # HTTP Basic Authorization headers (Base64-encoded credentials)
     (r"Authorization\s*:\s*Basic\s+[\w+/=]+", "Authorization: Basic <redacted>"),
 )
+
+
+class LoginRefused(ClientException):
+    """
+    The CCU refused a login.
+
+    The CCU gives the same answer for wrong credentials and for too many sessions. The second is
+    temporary, so this is no AuthFailure, which consumers treat as a reason to ask for credentials.
+    """
+
+
+def _redact_ipv6(match: re.Match[str]) -> str:  # kwonly: disable
+    """Replace an IPv6 address, keep a text that only looks like one."""
+    try:
+        IPv6Address(match.group(0))
+    except ValueError:
+        return match.group(0)
+    return "<ip-redacted>"
 
 
 def sanitize_error_message(*, message: str) -> str:
@@ -58,6 +97,9 @@ def sanitize_error_message(*, message: str) -> str:
     - Hostnames
     - Session IDs
     - Passwords
+    - SGTINs
+
+    The result is one line of limited length.
 
     Args:
         message: The error message to sanitize.
@@ -66,10 +108,10 @@ def sanitize_error_message(*, message: str) -> str:
         Sanitized error message.
 
     """
-    result = message
+    result = _IPV6_CANDIDATE_PATTERN.sub(_redact_ipv6, message[:_MAX_SANITIZE_LENGTH])
     for pattern, replacement in _SENSITIVE_PATTERNS:
         result = re.sub(pattern, replacement, result, flags=re.IGNORECASE)
-    return result
+    return limit_log_text(text=result)
 
 
 @dataclass(slots=True)
@@ -116,11 +158,13 @@ def map_jsonrpc_error(*, error: Mapping[str, Any], ctx: RpcContext) -> Exception
     code = int(error.get("code", 0))
     message = str(error.get("message", ""))
     # Enrich message with context
-    base_msg = f"{message} ({ctx.fmt()})"
+    base_msg = f"{limit_log_text(text=message)} ({ctx.fmt()})"
 
     # Map common codes
     if message.startswith("access denied") or code in (401, -32001):
         return AuthFailure(base_msg)
+    if ctx.method == _LOGIN_METHOD and code == _LOGIN_REFUSED_CODE:
+        return LoginRefused(base_msg)
     if "internal error" in message.lower() or code in (-32603, 500):
         return InternalBackendException(base_msg)
     # Generic client exception for others
@@ -138,7 +182,7 @@ def map_transport_error(*, exc: BaseException, ctx: RpcContext) -> Exception:
 def map_xmlrpc_fault(*, code: int, fault_string: str, ctx: RpcContext) -> Exception:
     """Map XML-RPC fault to exception."""
     # Enrich message with context
-    fault_msg = f"XMLRPC Fault {code}: {fault_string} ({ctx.fmt()})"
+    fault_msg = f"XMLRPC Fault {code}: {limit_log_text(text=fault_string)} ({ctx.fmt()})"
     # Simple mappings
     if "unauthorized" in fault_string.lower():
         return AuthFailure(fault_msg)

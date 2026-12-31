@@ -250,18 +250,21 @@ BIDCOS_DEVICE_CHANNEL_DUMMY: Final = 999
 # The CCU WebUI also supports ÄäÖöÜüß, but these characters are not supported by the XmlRPC servers
 CCU_PASSWORD_PATTERN: Final = re.compile(r"[A-Za-z0-9.!$():;#-]{0,}")
 # Pattern is bigger than needed
-CHANNEL_ADDRESS_PATTERN: Final = re.compile(r"^[0-9a-zA-Z-]{5,20}:[0-9]{1,3}$")
-DEVICE_ADDRESS_PATTERN: Final = re.compile(r"^[0-9a-zA-Z-]{5,20}$")
+CHANNEL_ADDRESS_PATTERN: Final = re.compile(r"^[0-9a-zA-Z-]{5,20}:[0-9]{1,3}\Z")
+DEVICE_ADDRESS_PATTERN: Final = re.compile(r"^[0-9a-zA-Z-]{5,20}\Z")
 
 HOSTNAME_PATTERN: Final = re.compile(
-    r"^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(?:\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$"
+    r"^(?=.{1,253}\Z)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(?:\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*\Z"
 )
 IPV4_PATTERN: Final = re.compile(
-    r"^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$"
+    r"^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\Z"
 )
-IPV6_PATTERN: Final = re.compile(r"^\[?[0-9a-fA-F:]+\]?$")
+IPV6_PATTERN: Final = re.compile(r"^\[?[0-9a-fA-F:]+\]?\Z")
 
-HTMLTAG_PATTERN: Final = re.compile(r"<.*?>|&([a-z0-9]+|#[0-9]{1,6}|#x[0-9a-f]{1,6});")
+HTML_ENTITY_PATTERN: Final = re.compile(r"&([a-z0-9]+|#[0-9]{1,6}|#x[0-9a-f]{1,6});")
+# Matches from a "<" to the next ">", or to the end of the line if there is none. The second form is
+# no tag; matching it keeps the run time linear, because the same text is not searched again.
+HTMLTAG_PATTERN: Final = re.compile(rf"<[^>\n]*+>?|{HTML_ENTITY_PATTERN.pattern}")
 SCHEDULER_PROFILE_PATTERN: Final = re.compile(
     r"^P[1-6]_(ENDTIME|TEMPERATURE)_(MONDAY|TUESDAY|WEDNESDAY|THURSDAY|FRIDAY|SATURDAY|SUNDAY)_([1-9]|1[0-3])$"
 )
@@ -317,6 +320,17 @@ PING_PONG_CACHE_MAX_SIZE: Final = 100  # Maximum entries in ping/pong cache per 
 LOCAL_HOST: Final = "127.0.0.1"
 MAX_CACHE_AGE: Final = 15
 MAX_CONCURRENT_HTTP_SESSIONS: Final = 3
+# Limits for the answers of the backend, counted after decompression. The largest recorded answers are
+# 0.5 MB for JSON-RPC (123 devices) and 4.8 MB for XML-RPC (listDevices with 401 devices).
+MAX_JSON_RESPONSE_SIZE: Final = 32 * 1024 * 1024
+MAX_XML_RPC_RESPONSE_SIZE: Final = 64 * 1024 * 1024
+MAX_BACKUP_SIZE: Final = 1024 * 1024 * 1024
+# Total time of an XML-RPC call as a multiple of the timeout of a single socket operation.
+XML_RPC_TOTAL_TIMEOUT_FACTOR: Final = 3
+# Time stop() waits for the calls that are still running.
+XML_RPC_STOP_TIMEOUT: Final = 2 if _TEST_SPEEDUP else 10
+# Length of a text of the backend or a user in a log line, an exception or an incident.
+MAX_LOG_TEXT_LENGTH: Final = 500
 VALUE_CHANGE_POLL_TIMEOUT_MARGIN: Final = 10.0  # s on top of maxWait for the HTTP timeout
 VALUE_CHANGE_RETRY_INITIAL: Final = 5.0
 VALUE_CHANGE_RETRY_MAX: Final = 300.0
@@ -340,7 +354,7 @@ DETECTION_PORT_BIDCOS_RF: Final = (2001, 42001)
 DETECTION_PORT_HMIP_RF: Final = (2010, 42010)
 DETECTION_PORT_BIDCOS_WIRED: Final = (2000, 42000)
 DETECTION_PORT_VIRTUAL_DEVICES: Final = (9292, 49292)
-DETECTION_PORT_JSON_RPC: Final = ((80, False), (443, True))  # (port, tls)
+DETECTION_PORT_JSON_RPC: Final = ((443, True), (80, False))  # (port, tls)
 
 # Default JSON-RPC ports
 DEFAULT_JSON_RPC_PORT: Final = 80

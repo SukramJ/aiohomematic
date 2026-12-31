@@ -142,20 +142,24 @@ class GenericDataPoint[ParameterT: ParamType, InputParameterT: ParamType](
         do_validate: bool = True,
         retry: bool | None = None,
     ) -> set[DP_KEY_VALUE]:
-        """Send value to ccu, or use collector if set."""
+        """
+        Send value to ccu, or use collector if set.
+
+        Raises:
+            ValidationException: If the parameter cannot be written or does not accept the value.
+
+        """
         if not self.is_writable:
-            _LOGGER.error(
+            raise ValidationException(
                 i18n.tr(
-                    key="log.model.generic_data_point.send_value.not_writable",
+                    key="exception.model.generic_data_point.send_value.not_writable",
                     full_name=self.full_name,
                 )
             )
-            return set()
         try:
             prepared_value = self._prepare_value_for_sending(value=value, do_validate=do_validate)
-        except (ValueError, ValidationException) as verr:
-            _LOGGER.warning(verr)
-            return set()
+        except ValueError as verr:
+            raise ValidationException(str(verr)) from verr
 
         # The commanded value is the last user value. The device may settle on a
         # nearby step (e.g. a dimmer on its 0.5 % grid), and values reported while

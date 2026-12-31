@@ -53,7 +53,7 @@ class TestRfLock:
             wait_for_callback=WAIT_FOR_CALLBACK,
             priority=CommandPriority.CRITICAL,
             purge_addresses=frozenset({"VCU0000146:1"}),
-            retry=True,
+            retry=False,
         )
         assert lock.is_locked is False
         await lock.lock()
@@ -171,7 +171,7 @@ class TestIpLock:
             wait_for_callback=WAIT_FOR_CALLBACK,
             priority=CommandPriority.CRITICAL,
             purge_addresses=frozenset({"VCU9724704:0", "VCU9724704:1"}),
-            retry=True,
+            retry=False,
         )
         await central.event_coordinator.data_point_event(
             interface_id=const.INTERFACE_ID, channel_address="VCU9724704:1", parameter="LOCK_STATE", value=2
@@ -186,8 +186,13 @@ class TestIpLock:
             wait_for_callback=WAIT_FOR_CALLBACK,
             priority=CommandPriority.CRITICAL,
             purge_addresses=frozenset({"VCU9724704:0", "VCU9724704:1"}),
-            retry=True,
+            retry=False,
         )
+
+        await central.event_coordinator.data_point_event(
+            interface_id=const.INTERFACE_ID, channel_address="VCU9724704:1", parameter="LOCK_STATE", value=0
+        )
+        assert lock.is_locked is None
 
         assert lock.is_locking is None
         await central.event_coordinator.data_point_event(

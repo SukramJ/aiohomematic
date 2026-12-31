@@ -1023,6 +1023,30 @@ def _create_garage_door_mode(
 class TestCombinedDpGarageDoorMode:
     """Tests for CombinedDpGarageDoorMode."""
 
+    @pytest.mark.parametrize(
+        ("states", "expected"),
+        [
+            # Arrived, then moved again from elsewhere: the old command says nothing any more.
+            ((GarageDoorState.POSITION_UNKNOWN, GarageDoorState.OPEN, GarageDoorState.POSITION_UNKNOWN), None),
+            # Turned back on the way.
+            ((GarageDoorState.POSITION_UNKNOWN, GarageDoorState.CLOSED, GarageDoorState.POSITION_UNKNOWN), None),
+            # The state from before the command, reported once more before the door moves.
+            ((GarageDoorState.CLOSED, GarageDoorState.POSITION_UNKNOWN), GarageDoorState.OPEN),
+        ],
+    )
+    def test_held_mode_ends_with_the_movement(self, states: tuple[str, ...], expected: str | None) -> None:
+        """Test the commanded mode is held until the door has moved and reported a position."""
+        channel = _create_mock_channel()
+        state_dp = _create_mock_door_dp(value=GarageDoorState.CLOSED)
+        mode = _create_garage_door_mode(channel=channel, state_dp=state_dp, command_dp=_create_mock_door_dp())
+        mode.note_command(command=GarageDoorCommand.OPEN)
+
+        for state in states:
+            state_dp.value = state
+            mode.publish_data_point_updated_event()
+
+        assert mode.value == expected
+
     def test_init(self) -> None:
         """Test initialization exposes the three discrete door modes as a SELECT."""
         channel = _create_mock_channel()

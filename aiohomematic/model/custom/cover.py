@@ -25,6 +25,7 @@ from aiohomematic.const import (
 from aiohomematic.converter import CPV_KEEP_VALUE, convert_hm_level_to_cpv
 from aiohomematic.interfaces.custom import CoverDataPointProtocol, GarageDataPointProtocol, TiltCoverDataPointProtocol
 from aiohomematic.model.combined import CombinedGarageDoorModeField
+from aiohomematic.model.combined.garage_door_mode import OPENING_DOOR_COMMANDS
 from aiohomematic.model.custom.capabilities.cover import (
     BLIND_CAPABILITIES,
     COVER_CAPABILITIES,
@@ -750,10 +751,10 @@ class CustomDpGarage(PositionMixin, CustomDataPoint, GarageDataPointProtocol):
 
     @property
     def is_closed(self) -> bool | None:
-        """Return if the garage door is closed."""
-        if self._dp_door_state.value is not None:
-            return str(self._dp_door_state.value) == GarageDoorState.CLOSED
-        return None
+        """Return if the garage door is closed, or None if its position is not known."""
+        if (door_state := self._dp_door_state.value) in (None, GarageDoorState.POSITION_UNKNOWN):
+            return None
+        return str(door_state) == GarageDoorState.CLOSED
 
     @property
     def is_closing(self) -> bool | None:
@@ -843,7 +844,9 @@ class CustomDpGarage(PositionMixin, CustomDataPoint, GarageDataPointProtocol):
 
     async def _send_door_command(self, *, command: GarageDoorCommand, collector: CallParameterCollector | None) -> None:
         """Send a door command, and show its mode unless the command failed or a newer one has replaced it."""
-        sent_values = await self._dp_door_command.send_value(value=command, collector=collector)
+        sent_values = await self._dp_door_command.send_value(
+            value=command, collector=collector, retry=False if command in OPENING_DOOR_COMMANDS else None
+        )
         if sent_values or collector is not None:
             self._dp_door_mode.note_command(command=command)
 

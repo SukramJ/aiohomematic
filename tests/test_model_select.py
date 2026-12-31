@@ -9,6 +9,7 @@ import pytest
 
 from aiohomematic.client import CommandPriority
 from aiohomematic.const import DataPointUsage, ParamsetKey
+from aiohomematic.exceptions import ValidationException
 from aiohomematic.model.generic import DpSelect
 from aiohomematic.model.hub import SysvarDpSelect
 from aiohomematic_test_support import const
@@ -122,8 +123,9 @@ class TestGenericSelect:
             central.query_facade.get_generic_data_point(channel_address="VCU6354483:1", parameter="WINDOW_STATE"),
         )
 
-        await select.send_value(value=3)
         # do not write. value above max
+        with pytest.raises(ValidationException):
+            await select.send_value(value=3)
         assert select.value == "CLOSED"
 
     @pytest.mark.asyncio

@@ -1501,7 +1501,7 @@ class TestCustomDpGarage:
             parameter="DOOR_COMMAND",
             value=GarageDoorCommand.PARTIAL_OPEN,
             priority=CommandPriority.HIGH,
-            retry=True,
+            retry=False,
         )
 
         # While travelling the door reports POSITION_UNKNOWN; the commanded mode is held.
@@ -1572,7 +1572,7 @@ class TestCustomDpGarage:
             parameter="DOOR_COMMAND",
             value=GarageDoorCommand.OPEN,
             priority=CommandPriority.HIGH,
-            retry=True,
+            retry=False,
         )
         await central.event_coordinator.data_point_event(
             interface_id=const.INTERFACE_ID, channel_address="VCU3574044:1", parameter="DOOR_STATE", value=1
@@ -1599,8 +1599,16 @@ class TestCustomDpGarage:
             parameter="DOOR_COMMAND",
             value=GarageDoorCommand.PARTIAL_OPEN,
             priority=CommandPriority.HIGH,
-            retry=True,
+            retry=False,
         )
+        await central.event_coordinator.data_point_event(
+            interface_id=const.INTERFACE_ID, channel_address="VCU3574044:1", parameter="DOOR_STATE", value=2
+        )
+        assert cover.is_closed is False
+        await central.event_coordinator.data_point_event(
+            interface_id=const.INTERFACE_ID, channel_address="VCU3574044:1", parameter="DOOR_STATE", value=3
+        )
+        assert cover.is_closed is None
         await central.event_coordinator.data_point_event(
             interface_id=const.INTERFACE_ID, channel_address="VCU3574044:1", parameter="DOOR_STATE", value=2
         )
@@ -1627,7 +1635,7 @@ class TestCustomDpGarage:
             parameter="DOOR_COMMAND",
             value=GarageDoorCommand.OPEN,
             priority=CommandPriority.HIGH,
-            retry=True,
+            retry=False,
         )
         await cover.stop()
         assert mock_client.method_calls[-1] == call.set_value(
@@ -1729,7 +1737,7 @@ class TestCustomDpGarage:
             parameter="DOOR_COMMAND",
             value=GarageDoorCommand.OPEN,
             priority=CommandPriority.HIGH,
-            retry=True,
+            retry=False,
         )
         await central.event_coordinator.data_point_event(
             interface_id=const.INTERFACE_ID, channel_address="VCU6166407:1", parameter="DOOR_STATE", value=1
@@ -1756,7 +1764,7 @@ class TestCustomDpGarage:
             parameter="DOOR_COMMAND",
             value=GarageDoorCommand.PARTIAL_OPEN,
             priority=CommandPriority.HIGH,
-            retry=True,
+            retry=False,
         )
         await central.event_coordinator.data_point_event(
             interface_id=const.INTERFACE_ID, channel_address="VCU6166407:1", parameter="DOOR_STATE", value=2
@@ -1784,7 +1792,7 @@ class TestCustomDpGarage:
             parameter="DOOR_COMMAND",
             value=GarageDoorCommand.OPEN,
             priority=CommandPriority.HIGH,
-            retry=True,
+            retry=False,
         )
         await cover.stop()
         assert mock_client.method_calls[-1] == call.set_value(

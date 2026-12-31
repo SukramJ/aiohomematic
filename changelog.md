@@ -31,6 +31,7 @@
 - **A switch is not turned on if its on time is refused.**
 - **Writing a system variable raises an exception if the CCU has not written it.** Control characters and line breaks in
   system variables and in parameters of scripts raise a `ValidationException`. So do numbers that are not finite.
+- **`openccu-data` is raised to 2026.12.14.** The texts of the CCU hold no HTML any more.
 - **Lock and stop commands are sent also while the circuit breaker is open.**
 - **The detection of a backend tries TLS first.** A central without TLS, or without a check of the certificate, logs one
   warning at the start.

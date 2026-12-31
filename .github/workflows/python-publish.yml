@@ -1,206 +1,228 @@
-# This workflow publishes the main AioHomematic package to PyPI when a GitHub Release is published,
-# and also creates a separate "support-vX.Y.Z" release that contains only the aiohomematic_test_support
-# folder as a ZIP PLUS an independently built support wheel/sdist (aiohomematic-support).
+# Publishes two packages from one tagged commit:
+# - aiohomematic, built from the repository root, to PyPI;
+# - aiohomematic-test-support, built from aiohomematic_test_support/ with the
+#   tag as its version, to PyPI and as the GitHub pre-release "support-<tag>"
+#   with the wheel, the sdist and a ZIP of the folder.
 #
-# Prereqs/assumptions:
-# - Root pyproject.toml excludes aiohomematic_test_support from prod builds (wheel/sdist).
-# - A minimal packaging setup exists at aiohomematic_test_support/{__init__.py, pyproject.toml}.
-# - Trusted Publishing to PyPI is configured for this repository.
+# release-on-tag.yml starts it with a repository_dispatch once the GitHub
+# Release exists. There is no "release: published" trigger: a release made with
+# GITHUB_TOKEN starts no workflow, and one made by hand would run on the tag,
+# not on main, which the environment "pypi" does not allow.
 #
-# Result:
-# - Main Release tag: vX.Y.Z  -> uploads to PyPI.
-# - Support Release tag: support-vX.Y.Z -> attaches:
-#       * aiohomematic_test_support-vX.Y.Z.zip
-#       * aiohomematic_test_support-<version>-py3-none-any.whl
-#       * aiohomematic_test_support-<version>.tar.gz
+# To publish a tag whose run was lost:
+#   gh api repos/SukramJ/aiohomematic/dispatches \
+#     -f event_type=release-on-tag-succeeded -f 'client_payload[tag]=<tag>'
+#
+# Prereqs:
+# - PyPI Trusted Publishing is configured for both packages with this
+#   repository and the name of this file, for aiohomematic also with the
+#   environment "pypi". Do not rename either.
+# - The tag matches the version declared in aiohomematic/const.py:VERSION.
+# - The root pyproject.toml and MANIFEST.in keep aiohomematic_test_support out
+#   of the main package.
 
 name: "Release: Publish to PyPI"
 
+# yamllint disable-line rule:truthy
 on:
-  release:
-    types: [published]
   repository_dispatch:
     types: [release-on-tag-succeeded]
 
-permissions:
-  contents: write # required to create tags/releases and upload assets
-  id-token: write # required for PyPI Trusted Publishing
+permissions: {}
 
+# A second run for the same tag waits; an upload is never cancelled halfway.
 concurrency:
-  group: python-publish-${{ github.event.release.tag_name || github.event.client_payload.tag || github.ref_name }}
-  cancel-in-progress: true
+  group: python-publish-${{ github.event.client_payload.tag }}
+  cancel-in-progress: false
 
 jobs:
-  # ==========================================================
-  # 1) MAIN BUILD JOB
-  #    - Builds the production distributions from the repo root
-  #    - Skips if the triggering tag already starts with "support-"
-  # ==========================================================
   release-build:
-    if: ${{ github.repository_owner == 'SukramJ' && ((github.event_name == 'release' && !startsWith(github.event.release.tag_name, 'support-')) || (github.event_name == 'repository_dispatch' && !startsWith(github.event.client_payload.tag, 'support-'))) }}
+    if: github.repository == 'SukramJ/aiohomematic'
     runs-on: ubuntu-latest
-    name: Build Main Package (${{ github.event.release.tag_name || github.event.client_payload.tag }})
+    timeout-minutes: 15
+    name: Build Main Package (${{ github.event.client_payload.tag }})
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
     env:
-      TAG_NAME: ${{ github.event.release.tag_name || github.event.client_payload.tag }}
+      TAG_NAME: ${{ github.event.client_payload.tag }}
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
+      - name: Require a CalVer tag
+        run: |
+          if ! [[ "$TAG_NAME" =~ ^20[0-9]{2}\.[0-9]{1,2}\.[0-9]{1,3}(b[0-9]+)?$ ]]; then
+            echo "::error::the payload holds no aiohomematic release tag"
+            exit 1
+          fi
 
+      # The run itself is on main; what is published is the tagged commit.
+      - name: Check out the tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: refs/tags/${{ github.event.client_payload.tag }}
+          # Full history, so origin/main is there for the ancestry check.
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The support jobs take the commit from here, not the tag again.
+      - name: Require the tagged commit on main and the tag to equal VERSION
+        id: commit
+        run: |
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::${TAG_NAME} ($(git rev-parse HEAD)) is not on main"
+            exit 1
+          fi
+          VERSION="$(sed -n 's/^VERSION: Final = "\(.*\)"$/\1/p' aiohomematic/const.py)"
+          if [ "$TAG_NAME" != "$VERSION" ]; then
+            echo "::error::tag ${TAG_NAME}, but aiohomematic/const.py says '${VERSION}'"
+            exit 1
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # No pip cache: nothing a pull request's run wrote reaches the build.
       - name: Set up Python
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.14"
-          cache: 'pip'
-          cache-dependency-path: |
-            requirements.txt
-            requirements_test.txt
 
-      - name: Build distributions (prod)
+      # --no-isolation takes setuptools from requirements_release.txt too. An
+      # isolated build would fetch the newest one.
+      - name: Build sdist + wheel
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install build
-          # Optional: if your tests requirements are needed for build steps
-          if [ -f requirements_test.txt ]; then pip install -r requirements_test.txt; fi
-          python -m build
+          python -m pip install --require-hashes --only-binary :all: -r requirements_release.txt
+          python -m build --no-isolation
           ls -l dist/
 
       - name: Upload built distributions as artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: release-dists
           path: dist/
+          if-no-files-found: error
 
-  # ==========================================================
-  # 2) PYPI PUBLISH JOB
-  #    - Publishes the built distributions to PyPI (Trusted Publishing)
-  # ==========================================================
   pypi-publish:
-    if: ${{ github.repository_owner == 'SukramJ' && ((github.event_name == 'release' && !startsWith(github.event.release.tag_name, 'support-')) || (github.event_name == 'repository_dispatch' && !startsWith(github.event.client_payload.tag, 'support-'))) }}
+    if: github.repository == 'SukramJ/aiohomematic'
     runs-on: ubuntu-latest
-    name: Publish to PyPI (${{ github.event.release.tag_name || github.event.client_payload.tag }})
+    timeout-minutes: 15
+    name: Publish to PyPI (${{ github.event.client_payload.tag }})
     needs: [release-build]
+    # Runs no repository code: only a job that uploads can get a PyPI token.
     permissions:
-      id-token: write
-      contents: read
+      id-token: write  # required for PyPI Trusted Publishing
     environment:
       name: pypi
-    env:
-      TAG_NAME: ${{ github.event.release.tag_name || github.event.client_payload.tag }}
     steps:
       - name: Download built distributions
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: release-dists
           path: dist/
       - name: Publish to PyPI (Trusted Publishing)
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
         with:
           packages-dir: dist/
 
-  # ==========================================================
-  # 3) SUPPORT RELEASE JOB
-  #    - Creates a separate support tag/release (support-vX.Y.Z)
-  #    - Zips only aiohomematic_test_support/ and also builds a real support package
-  # ==========================================================
-  support-release:
-    if: ${{ github.repository_owner == 'SukramJ' && ((github.event_name == 'release' && !startsWith(github.event.release.tag_name, 'support-')) || (github.event_name == 'repository_dispatch' && !startsWith(github.event.client_payload.tag, 'support-'))) }}
-    runs-on: ubuntu-latest
-    name: Create Support Release (support-${{ github.event.release.tag_name || github.event.client_payload.tag }})
+  support-build:
+    name: Build Support Package (${{ github.event.client_payload.tag }})
     needs: [release-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
-      contents: write
-      id-token: write # <- REQUIRED for OIDC here too
+      contents: read
     env:
-      TAG_NAME: ${{ github.event.release.tag_name || github.event.client_payload.tag }}
+      TAG_NAME: ${{ github.event.client_payload.tag }}
     steps:
-      - name: Checkout repository (full history for tags)
-        uses: actions/checkout@v7
+      - name: Check out the tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          fetch-depth: 0
+          ref: ${{ needs.release-build.outputs.sha }}
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.14"
-          cache: 'pip'
 
-      # Make a ZIP that contains a top-level 'aiohomematic_test_support/' folder WITHOUT touching your real package dir
-      - name: Create support-only ZIP (stage into temp folder)
+      - name: Create the support-only ZIP
         run: |
-          set -euo pipefail
-          rm -rf support_zip_stage
-          mkdir -p support_zip_stage
-          rsync -a --delete aiohomematic_test_support/ support_zip_stage/aiohomematic_test_support/
-          # If you also want to include non-.py files (e.g. py.typed, data), they’re already copied by rsync
-          (cd support_zip_stage && zip -r "../aiohomematic_test_support-${TAG_NAME}.zip" aiohomematic_test_support)
-          ls -l "aiohomematic_test_support-${TAG_NAME}.zip"
+          mkdir support_release
+          zip -r "support_release/aiohomematic_test_support-${TAG_NAME}.zip" aiohomematic_test_support
 
-      - name: Compute support version from main tag
-        id: vparse
+      # release-build let only a CalVer tag through, so it is safe in the
+      # replacement.
+      - name: Set the version of the support package
         run: |
-          RAW="${TAG_NAME}"   # e.g. v1.2.3
-          VER="${RAW#v}"             # -> 1.2.3
-          echo "SUPPORT_VER=${VER}" >> "$GITHUB_OUTPUT"
+          sed -i "s/^__version__ = \".*\"$/__version__ = \"${TAG_NAME}\"/" aiohomematic_test_support/__init__.py
+          grep -Fx "__version__ = \"${TAG_NAME}\"" aiohomematic_test_support/__init__.py
 
-      # Ensure __init__.py exists in the real package dir and inject the version
-      - name: Inject version into aiohomematic_test_support/__init__.py
+      - name: Build support sdist + wheel
         run: |
-          set -euo pipefail
-          VER="${{ steps.vparse.outputs.SUPPORT_VER }}"
-          if [ ! -f aiohomematic_test_support/__init__.py ]; then
-            echo '__version__ = "0.0.0"' > aiohomematic_test_support/__init__.py
-            echo "Created aiohomematic_test_support/__init__.py"
-          fi
-          python - <<'PY'
-          from pathlib import Path
-          import re
-          p = Path("aiohomematic_test_support/__init__.py")
-          txt = p.read_text(encoding="utf-8")
-          if "__version__" not in txt:
-              txt = '__version__ = "0.0.0"\n' + txt
-          txt = re.sub(r'__version__\s*=\s*".*?"', f'__version__ = "${{ steps.vparse.outputs.SUPPORT_VER }}"', txt)
-          p.write_text(txt, encoding="utf-8")
-          print("Injected version into", p)
-          PY
+          python -m pip install --require-hashes --only-binary :all: -r requirements_release.txt
+          python -m build --no-isolation --outdir support_release/dist aiohomematic_test_support
+          ls -lR support_release/
 
-      # Build wheel + sdist from the REAL package folder
-      - name: Build support package (wheel + sdist)
-        working-directory: aiohomematic_test_support
-        run: |
-          set -euo pipefail
-          python -m pip install --upgrade pip
-          python -m pip install build
-          python -m build
-          ls -l dist/
-
-      - name: Create & push support tag at the same commit
-        run: |
-          set -euo pipefail
-          SUPPORT_TAG="support-${TAG_NAME}"
-          if ! git rev-parse -q --verify "refs/tags/${SUPPORT_TAG}" >/dev/null; then
-            MAIN_SHA="$(git rev-list -n 1 "${TAG_NAME}")"
-            git tag "${SUPPORT_TAG}" "${MAIN_SHA}"
-            git push origin "${SUPPORT_TAG}"
-          fi
-
-      - name: Create/Update Support Release and upload assets
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3  # v3
+      - name: Upload built distributions as artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          tag_name: support-${{ env.TAG_NAME }}
-          name: "AioHomematic Support ${{ env.TAG_NAME }}"
-          body: |
-            Support-only release for testing. Contains only the `aiohomematic_test_support` package.
-            This release is linked to main release ${{ env.TAG_NAME }}.
-          prerelease: true
-          files: |
-            aiohomematic_test_support-${{ env.TAG_NAME }}.zip
-            aiohomematic_test_support/dist/*.whl
-            aiohomematic_test_support/dist/*.tar.gz
+          name: support-dists
+          path: support_release/
+          if-no-files-found: error
+
+  support-release:
+    name: Create Support Release (support-${{ github.event.client_payload.tag }})
+    needs: [release-build, support-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Holds the write token and runs no repository code.
+    permissions:
+      contents: write
+    env:
+      TAG_NAME: ${{ github.event.client_payload.tag }}
+      TAG_SHA: ${{ needs.release-build.outputs.sha }}
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: support-dists
+          path: support_release/
+
+      # The release creates the tag support-<tag> at the released commit. A tag
+      # made with GITHUB_TOKEN starts no workflow. One that is there already is
+      # kept, so a second run for the same tag passes.
+      - name: Create the support release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish support package to PyPI (OIDC Trusted Publishing)
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # release/v1
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "support-${TAG_NAME}" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "support-${TAG_NAME} is there already"
+            exit 0
+          fi
+          {
+            echo 'Support-only release for testing. Contains only the `aiohomematic_test_support` package.'
+            echo "This release is linked to main release ${TAG_NAME}."
+          } > notes.md
+          gh release create "support-${TAG_NAME}" --repo "$GITHUB_REPOSITORY" \
+            --target "$TAG_SHA" --prerelease \
+            --title "AioHomematic Support ${TAG_NAME}" --notes-file notes.md \
+            support_release/*.zip support_release/dist/*.whl support_release/dist/*.tar.gz
+
+  support-publish:
+    name: Publish Support Package to PyPI (${{ github.event.client_payload.tag }})
+    needs: [support-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Runs no repository code: only a job that uploads can get a PyPI token.
+    permissions:
+      id-token: write  # required for PyPI Trusted Publishing
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          packages-dir: aiohomematic_test_support/dist/
+          name: support-dists
+          path: support_release/
+
+      - name: Publish support package to PyPI (Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+        with:
+          packages-dir: support_release/dist/
           skip-existing: true
-          verbose: true

@@ -19,6 +19,7 @@ How It Works
 3. HIGH/LOW commands are enqueued in a priority queue (heapq)
 4. Background worker processes queue with throttle interval
 5. Within same priority, FIFO order is maintained
+6. Commands to the same address are always granted in the order they were enqueued
 
 Configuration
 -------------
@@ -35,9 +36,10 @@ Public API of this module is defined by __all__.
 
 import asyncio
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import IntEnum
 import heapq
+from itertools import count
 import logging
 import time
 from typing import Final
@@ -72,12 +74,14 @@ class PrioritizedCommand:
     Ordering:
     1. Priority (CRITICAL < HIGH < LOW)
     2. Timestamp (FIFO within same priority)
+    3. Sequence (FIFO within same timestamp)
     """
 
     priority: CommandPriority = field(compare=True)
     timestamp: float = field(compare=True)
     future: asyncio.Future[None] = field(compare=False, repr=False)
     device_address: str = field(compare=False)
+    sequence: int = field(compare=True, default=0)
 
 
 class CommandThrottle(CommandThrottleProtocol):
@@ -105,6 +109,7 @@ class CommandThrottle(CommandThrottleProtocol):
         "_lock",
         "_purged_count",
         "_queue",
+        "_sequence",
         "_stopped",
         "_throttled_count",
         "_worker_task",
@@ -133,6 +138,7 @@ class CommandThrottle(CommandThrottleProtocol):
         self._interval: Final = interval
         self._last_command_time: float = 0.0
         self._queue: list[PrioritizedCommand] = []
+        self._sequence: Final = count()
         self._lock: Final = asyncio.Lock()
         self._command_available: Final = asyncio.Event()
         self._stopped: bool = False
@@ -253,10 +259,12 @@ class CommandThrottle(CommandThrottleProtocol):
             timestamp=time.monotonic(),
             future=future,
             device_address=device_address,
+            sequence=next(self._sequence),
         )
 
         # Enqueue command and wake worker
         async with self._lock:
+            self._promote_older_commands(priority=priority, device_address=device_address)
             heapq.heappush(self._queue, cmd)
             queue_size = len(self._queue)
             self._command_available.set()
@@ -314,6 +322,18 @@ class CommandThrottle(CommandThrottleProtocol):
 
         return len(self._burst_timestamps) > self._burst_threshold
 
+    def _promote_older_commands(self, *, priority: CommandPriority, device_address: str) -> None:
+        """Raise queued commands of the address to the priority, so that a newer command does not overtake them."""
+        if not device_address or not any(
+            cmd.device_address == device_address and cmd.priority > priority for cmd in self._queue
+        ):
+            return
+        self._queue = [
+            replace(cmd, priority=min(cmd.priority, priority)) if cmd.device_address == device_address else cmd
+            for cmd in self._queue
+        ]
+        heapq.heapify(self._queue)
+
     async def _purge_commands(self, *, purge_addresses: frozenset[str]) -> None:
         """Cancel and remove pending commands matching any of the given channel addresses."""
         async with self._lock:
@@ -348,8 +368,8 @@ class CommandThrottle(CommandThrottleProtocol):
 
         Worker Loop:
         1. Wait for commands in queue
-        2. Pop highest priority command
-        3. Apply throttle delay if needed
+        2. Apply throttle delay if needed (the commands stay queued, so they can still be purged)
+        3. Pop highest priority command
         4. Grant permission (resolve future)
         5. Repeat
         """
@@ -371,34 +391,33 @@ class CommandThrottle(CommandThrottleProtocol):
                     if self._stopped:
                         break  # type: ignore[unreachable]  # mypy doesn't track async state changes
 
-                # Pop highest priority command (FIFO within priority)
-                async with self._lock:
-                    if not self._queue:
-                        continue
-                    cmd = heapq.heappop(self._queue)
-                    queue_size = len(self._queue)
-
                 # Apply throttle delay if needed
                 if (elapsed := time.monotonic() - self._last_command_time) < self._interval:
                     delay = self._interval - elapsed
                     self._throttled_count += 1
 
                     _LOGGER.debug(
-                        "COMMAND_THROTTLE[%s]: Delaying %s command by %.3fs (device=%s, queue_size=%d)",
+                        "COMMAND_THROTTLE[%s]: Delaying next command by %.3fs (queue_size=%d)",
                         self._interface_id,
-                        cmd.priority.name,
                         delay,
-                        cmd.device_address,
-                        queue_size,
+                        len(self._queue),
                     )
 
                     await asyncio.sleep(delay)
 
+                # Pop highest priority command (FIFO within priority)
+                async with self._lock:
+                    if not self._queue:
+                        continue
+                    cmd = heapq.heappop(self._queue)
+
+                # The caller has given up waiting
+                if cmd.future.done():
+                    continue
+
                 # Update timestamp and grant permission
                 self._last_command_time = time.monotonic()
-
-                if not cmd.future.done():
-                    cmd.future.set_result(None)
+                cmd.future.set_result(None)
 
             except asyncio.CancelledError:
                 _LOGGER.info(

@@ -510,6 +510,24 @@ class TestDetectBackend:
         assert query.call_args.kwargs["tls"] is True
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("timeout_config", [None, TimeoutConfig()])
+    async def test_detect_backend_tls_only(self, timeout_config: TimeoutConfig | None) -> None:
+        """Test that the ports without TLS are left alone if the configuration does not allow them."""
+        probes: list[bool] = []
+
+        async def mock_probe(**kwargs: Any) -> str | None:
+            probes.append(kwargs["tls"])
+            return None if kwargs["tls"] else "3.61.345"
+
+        with patch("aiohomematic.backend_detection._probe_xml_rpc_port", side_effect=mock_probe):
+            result = await detect_backend(
+                config=DetectionConfig(host="192.168.1.100", allow_unencrypted=False), timeout_config=timeout_config
+            )
+
+        assert result is None
+        assert probes == [True, True, True]
+
+    @pytest.mark.asyncio
     async def test_detect_backend_wrong_credentials(self) -> None:
         """Test that refused credentials end the detection on ports with and without TLS."""
         for refused_tls in (True, False):

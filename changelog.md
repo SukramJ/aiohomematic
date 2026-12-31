@@ -6,6 +6,7 @@
 
 - **`script/anonymize_session.py`** replaces addresses, names, serials, hosts and texts in an existing session
   recording. With `--neutral-values` it also sets reported values and settings to the defaults of their parameters.
+- **`DetectionConfig.allow_unencrypted`** (default: on). Without it the detection of a backend uses the TLS ports only.
 - **A security policy** (`SECURITY.md`) and an audit profile (`notes/security/audit-profile.md`).
 
 ### Changed

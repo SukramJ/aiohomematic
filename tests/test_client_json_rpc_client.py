@@ -3,7 +3,7 @@
 """Integration and unit tests for the JSON-RPC client using the local mock server."""
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 import contextlib
 from datetime import datetime
 import logging
@@ -28,7 +28,6 @@ from aiohomematic.client.json_rpc import (
 )
 from aiohomematic.const import (
     MAX_CONCURRENT_HTTP_SESSIONS,
-    UTF_8,
     DescriptionMarker,
     HubValueType,
     Interface,
@@ -60,14 +59,17 @@ class _FakeResponse:
         self.status = status
         self._json_value = json_value
         self._read_bytes = read_bytes or b"{}"
+        self.content_type = "application/json"
 
-    async def json(self, encoding: str = UTF_8) -> Any:
+    @property
+    def content(self) -> Self:
+        return self
+
+    async def iter_chunked(self, n: int) -> AsyncIterator[bytes]:
         if isinstance(self._json_value, Exception):
-            raise self._json_value
-        return self._json_value
-
-    async def read(self) -> bytes:
-        return self._read_bytes
+            yield self._read_bytes
+        else:
+            yield compat.dumps(obj=self._json_value)
 
 
 SUCCESS = '{"HmIP-RF.0001D3C99C3C93%3A0.CONFIG_PENDING":false,\r\n"VirtualDevices.INT0000001%3A1.SET_POINT_TEMPERATURE":4.500000,\r\n"VirtualDevices.INT0000001%3A1.SWITCH_POINT_OCCURED":false,\r\n"VirtualDevices.INT0000001%3A1.VALVE_STATE":4,\r\n"VirtualDevices.INT0000001%3A1.WINDOW_STATE":0,\r\n"HmIP-RF.001F9A49942EC2%3A0.CARRIER_SENSE_LEVEL":10.000000,\r\n"HmIP-RF.0003D7098F5176%3A0.UNREACH":false,\r\n"BidCos-RF.OEQ1860891%3A0.UNREACH":true,\r\n"BidCos-RF.OEQ1860891%3A0.STICKY_UNREACH":true,\r\n"BidCos-RF.OEQ1860891%3A1.INHIBIT":false,\r\n"HmIP-RF.000A570998B3FB%3A0.CONFIG_PENDING":false,\r\n"HmIP-RF.000A570998B3FB%3A0.UPDATE_PENDING":false,\r\n"HmIP-RF.000A5A4991BDDC%3A0.CONFIG_PENDING":false,\r\n"HmIP-RF.000A5A4991BDDC%3A0.UPDATE_PENDING":false,\r\n"BidCos-RF.NEQ1636407%3A1.STATE":0,\r\n"BidCos-RF.NEQ1636407%3A2.STATE":false,\r\n"BidCos-RF.NEQ1636407%3A2.INHIBIT":false,\r\n"CUxD.CUX2800001%3A12.TS":"0"}'
@@ -488,7 +490,7 @@ class TestJsonRpcClientErrorHandling:
     async def test__get_json_reponse_valueerror_fallback(
         self, monkeypatch: pytest.MonkeyPatch, aiohttp_session: ClientSession
     ) -> None:
-        """_get_json_reponse should fall back to reading bytes and orjson when response.json() raises ValueError."""
+        """_get_json_reponse should escape raw control characters if the answer cannot be parsed."""
         conn_state = hmcu.CentralConnectionState()
         client = AioJsonRpcAioHttpClient(
             username="u",
@@ -498,10 +500,9 @@ class TestJsonRpcClientErrorHandling:
             client_session=aiohttp_session,
             tls=False,
         )
-        # Fake response returning ValueError on json; read returns valid JSON bytes
-        resp = _FakeResponse(status=200, json_value=ValueError("bad json"), read_bytes=b'{"ok": true}')
+        resp = _FakeResponse(status=200, json_value=ValueError("bad json"), read_bytes=b'{"name": "a\tb"}')
         parsed = await client._get_json_reponse(response=resp)  # type: ignore[arg-type]
-        assert parsed == {"ok": True}
+        assert parsed == {"name": "a\tb"}
 
     @pytest.mark.asyncio
     async def test_do_post_error_branches(
@@ -2293,8 +2294,12 @@ class TestJsonRpcClientNewCoverage:
             async def __aexit__(self, *args: object) -> None:
                 pass
 
-            async def read(self) -> bytes:
-                return fake_content
+            @property
+            def content(self) -> Self:
+                return self
+
+            async def iter_chunked(self, n: int) -> AsyncIterator[bytes]:
+                yield fake_content
 
         monkeypatch.setattr(client._client_session, "get", lambda *a, **kw: _FakeGetResponse())
 

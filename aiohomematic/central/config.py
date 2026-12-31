@@ -11,7 +11,8 @@ __kwonly_check__ = False
 
 import asyncio
 from collections.abc import Set as AbstractSet
-from typing import Any
+import logging
+from typing import Any, Final
 
 from aiohttp import ClientSession
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SkipValidation, model_validator
@@ -55,11 +56,13 @@ from aiohomematic.store import StorageFactoryProtocol
 from aiohomematic.support import check_password, extract_exc_args, is_host, is_ipv4_address, is_port
 from aiohomematic.support.file_ops import _check_or_create_directory_sync
 
+_LOGGER: Final = logging.getLogger(__name__)
+
 
 class CentralConfig(BaseModel):
     """Configuration for CentralUnit initialization and behavior."""
 
-    model_config = ConfigDict(frozen=False, arbitrary_types_allowed=True, extra="forbid")
+    model_config = ConfigDict(frozen=False, arbitrary_types_allowed=True, extra="forbid", hide_input_in_errors=True)
 
     # Required fields
     central_id: str
@@ -447,6 +450,7 @@ class CentralConfig(BaseModel):
         """Create the central asynchronously."""
         try:
             await self.check_config()
+            self._log_transport_security()
             return CentralUnit(central_config=self)
         except BaseHomematicException as bhexc:  # pragma: no cover
             raise AioHomematicException(
@@ -481,6 +485,13 @@ class CentralConfig(BaseModel):
         self._sysvar_value_change_enabled = (
             OptionalSettings.SYSVAR_VALUE_CHANGE in self.optional_settings and self.enable_sysvar_scan
         )
+
+    def _log_transport_security(self) -> None:
+        """Warn once per central about a connection that is not encrypted or not verified."""
+        if not self.tls:
+            _LOGGER.warning(i18n.tr(key="log.central.config.tls_disabled", name=self.name))
+        elif not self.verify_tls:
+            _LOGGER.warning(i18n.tr(key="log.central.config.tls_not_verified", name=self.name))
 
 
 def _check_config_sync(

@@ -120,7 +120,13 @@ class ParamsetDescriptionRegistry(
             paramset_description: Raw paramset description from CCU.
             device_type: Device TYPE from DeviceDescription for patch matching.
 
+        Raises:
+            ValueError: If the address cannot be parsed. The cache is unchanged then.
+
         """
+        # Check the address before anything is stored: what is stored here is also saved.
+        get_split_channel_address(channel_address=channel_address)
+
         # Phase 1: Type normalization
         normalized = normalize_paramset_description(paramset=paramset_description)
 
@@ -134,11 +140,6 @@ class ParamsetDescriptionRegistry(
 
         self._raw_paramset_descriptions[interface_id][channel_address][paramset_key] = patched
         self._add_address_parameter(channel_address=channel_address, paramsets=[patched])
-
-    async def clear(self) -> None:
-        """Remove storage and clear all content including indexes."""
-        await super().clear()
-        self._address_parameter_cache.clear()
 
     def get_channel_addresses_by_paramset_key(
         self, *, interface_id: str, device_address: str
@@ -235,6 +236,11 @@ class ParamsetDescriptionRegistry(
             for parameter in paramset:
                 cache.setdefault((device_address, parameter), set()).add(channel_no)
 
+    def _clear_content(self) -> None:
+        """Clear the in-memory content including indexes."""
+        super()._clear_content()
+        self._address_parameter_cache.clear()
+
     def _create_empty_content(self) -> dict[str, Any]:
         """Create empty content structure."""
         return defaultdict(lambda: defaultdict(lambda: defaultdict(dict)))
@@ -273,6 +279,15 @@ class ParamsetDescriptionRegistry(
         self._content.update(self._create_empty_content())
         for interface_id, channels in data.items():
             for channel_address, paramsets in channels.items():
+                try:
+                    get_split_channel_address(channel_address=channel_address)
+                except ValueError:
+                    _LOGGER.warning(  # i18n-log: ignore
+                        "CACHE_LOAD: Ignoring paramset descriptions with the invalid address %s for %s",
+                        channel_address,
+                        interface_id,
+                    )
+                    continue
                 for paramset_key_str, paramset_desc in paramsets.items():
                     self._content[interface_id][channel_address][ParamsetKey(paramset_key_str)] = paramset_desc
 

@@ -7,6 +7,7 @@ from typing import Any, Final, override
 
 from slugify import slugify
 
+from aiohomematic import i18n
 from aiohomematic.const import (
     PROGRAM_ADDRESS,
     SYSVAR_ADDRESS,
@@ -17,6 +18,7 @@ from aiohomematic.const import (
     SystemVariableData,
 )
 from aiohomematic.decorators import inspector
+from aiohomematic.exceptions import ClientException
 from aiohomematic.interfaces import (
     CentralInfoProtocol,
     ChannelLookupProtocol,
@@ -236,11 +238,17 @@ class GenericSysvarDataPoint(GenericHubDataPoint, GenericSysvarDataPointProtocol
 
     @inspector
     async def send_variable(self, *, value: Any) -> None:
-        """Set variable value on the backend."""
-        if client := self._primary_client_provider.primary_client:
-            await client.set_system_variable(
-                legacy_name=self._legacy_name, value=parse_sys_var(data_type=self._data_type, raw_value=value)
-            )
+        """
+        Set variable value on the backend.
+
+        Raises:
+            ClientException: If the backend has not written the value.
+
+        """
+        if (client := self._primary_client_provider.primary_client) is None or not await client.set_system_variable(
+            legacy_name=self._legacy_name, value=parse_sys_var(data_type=self._data_type, raw_value=value)
+        ):
+            raise ClientException(i18n.tr(key="exception.model.hub.send_variable.failed", name=self._legacy_name))
         self._write_unconfirmed_value(value=value, write_at=datetime.now())
 
     def write_value(self, *, value: Any, write_at: datetime) -> None:

@@ -1,6 +1,5 @@
 ignore: |
   .github/FUNDING.yml
-  .github/workflows/python-publish.yml
 rules:
   braces:
     level: error

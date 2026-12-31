@@ -92,19 +92,18 @@ head -1 changelog.md
 grep "^VERSION" aiohomematic/const.py
 ```
 
-### 6. Commit and Tag
+### 6. Merge and Tag
+
+Bring the version change to `main` with a pull request. Then tag the merged commit and push
+that one tag:
 
 ```bash
-# Commit version changes
-git add changelog.md aiohomematic/const.py
-git commit -m "Release version 2025.12.43"
-
-# Create annotated tag
-git tag -a "2025.12.43" -m "Release 2025.12.43"
-
-# Push with tags
-git push origin main --tags
+git fetch origin
+git tag -a "2025.12.43" -m "Release 2025.12.43" origin/main
+git push origin 2025.12.43
 ```
+
+A tag whose commit is not on `main`, or that differs from `VERSION`, is not released.
 
 ## Changelog Format
 
@@ -169,25 +168,28 @@ For urgent fixes to the current release:
 
 2. Apply fix and increment version: `2025.12.43` → `2025.12.44`
 
-3. Follow normal release process
+3. Merge the fix into `main` with a pull request; only a commit on `main` is released
 
-## Release Notes
-
-For significant releases, create release notes on GitHub:
-
-1. Go to **Releases** → **Draft a new release**
-2. Select the tag
-3. Title: `Version YYYY.MM.NN`
-4. Body: Copy relevant changelog sections
-5. Attach any relevant assets
+4. Follow normal release process
 
 ## Automation
 
-GitHub Actions automatically:
+Tests, linters and CodeQL run on every pull request. Pushing a tag starts the release:
 
-- Runs tests on PR creation
-- Validates version format
-- Publishes to PyPI on tag push
+1. `release-on-tag.yml` checks that the tagged commit is on `main` and that the tag equals
+   `VERSION`, and runs the tests on the tagged commit. It then creates the GitHub Release;
+   its text is the changelog section of the version.
+2. `python-publish.yml` builds the tagged commit and publishes two packages to PyPI:
+   `aiohomematic`, and `aiohomematic-test-support` with the same version. The latter also
+   gets the GitHub pre-release `support-<version>`.
+
+Do not create the GitHub Release by hand: that does not publish to PyPI. If a job fails for
+a passing reason, re-run the failed jobs. The head of `python-publish.yml` has the command
+that publishes a tag whose run was lost.
+
+The build tools are pinned with hashes in `requirements_release.txt`, those of the
+documentation in `.github/requirements/docs.txt`. The head of each file says how to
+regenerate it.
 
 ## Common Mistakes
 
@@ -196,6 +198,7 @@ GitHub Actions automatically:
 | Modifying tagged version | Create new version instead        |
 | VERSION out of sync      | Always update both files together |
 | Missing changelog entry  | Add entry before tagging          |
+| Tag on a branch commit   | Merge first, then tag `main`      |
 | Wrong version format     | Use `YYYY.MM.NN` exactly          |
 
 ## See Also

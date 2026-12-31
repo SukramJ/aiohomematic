@@ -203,11 +203,13 @@ snapshot = central.metrics_aggregator.snapshot()
 ## godevccu simulator for tests
 
 The simulator-backed tests run against [godevccu](https://github.com/SukramJ/godevccu),
-a virtual CCU shipped as a single binary. The version is pinned in `.godevccu-version`.
-Install it once (and again after the pin changes):
+a virtual CCU shipped as a single binary. The version is pinned in `.godevccu-version`,
+the SHA-256 checksums of its binaries in `.godevccu-checksums`; change both together
+(the checksums are the `.sha256` files of the godevccu release). Install it once (and
+again after the pin changes):
 
 ```bash
-script/install_godevccu.sh   # downloads into .godevccu/ and verifies the checksum
+script/install_godevccu.sh   # downloads into .godevccu/ and verifies the pinned checksum
 ```
 
 The fixtures look for the binary in this order: `GODEVCCU_BIN`, `.godevccu/godevccu`,

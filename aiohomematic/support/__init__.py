@@ -43,12 +43,14 @@ from aiohomematic import compat, i18n
 from aiohomematic.const import (
     CCU_PASSWORD_PATTERN,
     HOSTNAME_PATTERN,
+    HTML_ENTITY_PATTERN,
     HTMLTAG_PATTERN,
     INIT_DATETIME,
     IPV4_PATTERN,
     IPV6_PATTERN,
     ISO_8859_1,
     MAX_CACHE_AGE,
+    MAX_LOG_TEXT_LENGTH,
     NO_CACHE_ENTRY,
     TIMEOUT,
     UTF_8,
@@ -61,6 +63,14 @@ from aiohomematic.exceptions import AioHomematicException, BaseHomematicExceptio
 from aiohomematic.support.address import is_device_address
 
 _LOGGER: Final = logging.getLogger(__name__)
+
+# Control characters and the line and paragraph separator: everything that can start a new line.
+_LINE_CONTROL_PATTERN: Final = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def _escape_control_char(match: re.Match[str]) -> str:  # kwonly: disable
+    """Return a visible form of a control character."""
+    return match.group(0).encode("unicode_escape").decode("ascii")
 
 
 def extract_exc_args(*, exc: Exception) -> tuple[Any, ...] | Any:
@@ -505,7 +515,22 @@ def supports_rx_mode(*, command_rx_mode: CommandRxMode, rx_modes: tuple[RxMode, 
 
 def cleanup_text_from_html_tags(*, text: str) -> str:
     """Cleanup text from html tags."""
-    return re.sub(HTMLTAG_PATTERN, "", text)
+
+    def replace(match: re.Match[str]) -> str:
+        """Remove a tag or an entity; keep the text after a "<" without an end."""
+        if (found := match.group(0)).startswith("&") or found.endswith(">"):
+            return ""
+        return HTML_ENTITY_PATTERN.sub("", found)
+
+    return HTMLTAG_PATTERN.sub(replace, text)
+
+
+def limit_log_text(*, text: str, max_length: int = MAX_LOG_TEXT_LENGTH) -> str:
+    """Return the text as one line of limited length, with control characters escaped."""
+    shortened = _LINE_CONTROL_PATTERN.sub(_escape_control_char, text[:max_length])
+    if len(shortened) <= max_length and len(text) <= max_length:
+        return shortened
+    return f"{shortened[:max_length]}... [{len(text)} characters]"
 
 
 def create_random_device_addresses(*, addresses: list[str]) -> dict[str, str]:
@@ -561,11 +586,11 @@ def log_boundary_error(
     log_message = f"[boundary={boundary} action={action} err={err_name}"
 
     if (err_args := extract_exc_args(exc=err)) and err_args != err_name:
-        log_message += f": {err_args}"
+        log_message += f": {limit_log_text(text=str(err_args))}"
     log_message += "]"
 
     if message:
-        log_message += f" {message}"
+        log_message += f" {limit_log_text(text=message)}"
 
     if log_context:
         log_message += f" ctx={compat.dumps(obj=_safe_log_context(context=log_context), option=compat.OPT_SORT_KEYS).decode(encoding=UTF_8)}"

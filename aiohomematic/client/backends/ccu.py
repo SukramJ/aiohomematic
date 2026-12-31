@@ -14,6 +14,7 @@ import asyncio
 from collections.abc import Mapping
 from datetime import datetime
 import logging
+import re
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from aiohomematic.client.backends.base import BaseBackend
@@ -42,7 +43,7 @@ from aiohomematic.const import (
 )
 from aiohomematic.exceptions import BaseHomematicException
 from aiohomematic.schemas import normalize_device_description
-from aiohomematic.support import extract_exc_args
+from aiohomematic.support import extract_exc_args, limit_log_text
 
 if TYPE_CHECKING:
     from aiohomematic.client.json_rpc import AioJsonRpcAioHttpClient
@@ -51,6 +52,8 @@ if TYPE_CHECKING:
 __all__ = ["CcuBackend"]
 
 _LOGGER: Final = logging.getLogger(__name__)
+
+_FILE_NAME_UNSAFE_PATTERN: Final = re.compile(r"[^A-Za-z0-9._-]")
 
 
 class CcuBackend(BaseBackend):
@@ -158,7 +161,7 @@ class CcuBackend(BaseBackend):
             if status_data.status == BackupStatus.COMPLETED:
                 _LOGGER.info(  # i18n-log: ignore
                     "CREATE_BACKUP: Completed - %s (%s bytes)",
-                    status_data.filename,
+                    limit_log_text(text=str(status_data.filename)),
                     status_data.size,
                 )
                 if (content := await self._json_rpc.download_backup()) is None:
@@ -555,4 +558,6 @@ class CcuBackend(BaseBackend):
         hostname = self._system_information.hostname or "CCU"
         version = self._system_information.version or "unknown"
         timestamp = datetime.now().strftime("%Y-%m-%d-%H%M")
-        return f"{hostname}-{version}-{timestamp}.sbk"
+        # The backend reports both parts, and consumers join the name to a directory.
+        prefix = _FILE_NAME_UNSAFE_PATTERN.sub("_", f"{hostname}-{version}").lstrip(".")
+        return f"{prefix}-{timestamp}.sbk"

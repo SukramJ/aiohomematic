@@ -834,7 +834,7 @@ class AsyncXmlRpcServer:
                 return
 
             # A central that waited for the lock while the server was stopped starts it again
-            self._instances[(self._ip_addr, self._requested_port)] = self
+            self._instances.setdefault((self._ip_addr, self._requested_port), self)
 
             self._runner = web.AppRunner(
                 self._app,
@@ -853,7 +853,7 @@ class AsyncXmlRpcServer:
                 await self._site.start()
             except BaseException:
                 # Clean up on failure to prevent resource leaks
-                self._instances.pop((self._ip_addr, self._requested_port), None)
+                self._forget_instance()
                 await self._cleanup_partial_start()
                 raise
 
@@ -882,7 +882,7 @@ class AsyncXmlRpcServer:
 
             _LOGGER.debug("Stopping AsyncXmlRpcServer")
             self._started = False
-            self._instances.pop((self._ip_addr, self._requested_port), None)
+            self._forget_instance()
 
             if self._site:
                 await self._site.stop()
@@ -917,6 +917,11 @@ class AsyncXmlRpcServer:
         """Emit the error counter metric (if central registered)."""
         if event_bus := self._event_bus:
             emit_counter(event_bus=event_bus, key=MetricKeys.rpc_server_error())
+
+    def _forget_instance(self) -> None:
+        """Forget this server, but not another one that has taken its place."""
+        if self._instances.get(key := (self._ip_addr, self._requested_port)) is self:
+            del self._instances[key]
 
     async def _handle_health_check(
         self,

@@ -215,6 +215,28 @@ class TestWrite:
         )
         assert {path: path.read_bytes() for path in files} == {path: files[path] + b" " for path in files}
 
+    async def test_stop_during_load_keeps_the_files(self, tmp_path: Path) -> None:
+        """A load that is cancelled half way through does not count as loaded."""
+        coordinator = _cache_coordinator(tmp_path=tmp_path)
+        await coordinator.load_persistent_caches()
+        coordinator.device_descriptions.add_device(
+            interface_id=_INTERFACE_ID, device_description=_description(address="VCU0000001")
+        )
+        await coordinator.save_all(save_device_descriptions=True, save_paramset_descriptions=True)
+        files = {path: path.read_bytes() for path in tmp_path.rglob("*.json")}
+
+        async def hang(*_: Any, **__: Any) -> None:
+            await asyncio.sleep(3600)
+
+        coordinator = _cache_coordinator(tmp_path=tmp_path)
+        with patch.object(Storage, "load", hang):
+            load = asyncio.create_task(coordinator.load_persistent_caches())
+            await asyncio.sleep(0.01)
+            load.cancel()
+            await asyncio.wait((load,))
+        await coordinator.save_all(save_device_descriptions=True, save_paramset_descriptions=True)
+        assert {path: path.read_bytes() for path in files} == files
+
 
 class TestIncidentHistory:
     """Incidents cannot be fetched again."""

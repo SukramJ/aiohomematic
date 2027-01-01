@@ -312,6 +312,8 @@ class CentralUnit(
         )
         self._version: str | None = None
         self._callback_lock: Final = asyncio.Lock()
+        self._start_task: asyncio.Task[None] | None = None
+        self._stop_lock: Final = asyncio.Lock()
         self._rpc_callback_ip: str = IP_ANY_V4
         self._listen_ip_addr: str = IP_ANY_V4
         self._listen_port_xml_rpc: int = PORT_ANY
@@ -623,10 +625,18 @@ class CentralUnit(
                 reason="start() called",
             )
 
+        # An own task, so that a stop can end the start without cancelling the task of the caller
+        self._start_task = asyncio.create_task(self._start())
         try:
-            await self._start()
+            await self._start_task
+        except asyncio.CancelledError:
+            _LOGGER.debug("START: Start of central %s cancelled", self.name)
+            await self.stop()
+            # Cancelled by a stop: the caller itself goes on
+            if (current_task := asyncio.current_task()) is not None and current_task.cancelling():
+                raise
         except BaseException:
-            # Aborted, e.g. because Home Assistant has cancelled the setup: nothing of it may stay
+            # Aborted: nothing of it may stay
             _LOGGER.debug("START: Start of central %s aborted", self.name)
             await self.stop()
             raise
@@ -636,30 +646,10 @@ class CentralUnit(
         Stop processing of the central unit.
 
         The steps that need the backend have a limited time and may fail. What belongs to this
-        process is released in any case.
+        process is released in any case. A start that is under way is ended first.
         """
-        _LOGGER.debug("STOP: Central %s is %s", self.name, self.state)
-        if self.state == CentralState.STOPPED:
-            _LOGGER.debug("STOP: Central %s is already stopped", self.name)
-            return
-
-        # Transition to STOPPED directly (no intermediate STOPPING state in CentralState)
-        _LOGGER.debug("STOP: Stopping Central %s", self.name)
-
-        try:
-            async with asyncio.timeout(STOP_TIMEOUT):
-                await self._sign_off()
-        except TimeoutError:
-            _LOGGER.warning("STOP: Central %s is stopped without waiting any longer", self.name)  # i18n-log: ignore
-        finally:
-            await self._release_resources()
-
-        # Transition central state machine to STOPPED
-        if self._central_state_machine.can_transition_to(target=CentralState.STOPPED):
-            self._central_state_machine.transition_to(
-                target=CentralState.STOPPED,
-                reason="stop() completed",
-            )
+        async with self._stop_lock:
+            await self._stop()
 
     async def validate_config_and_get_system_information(self) -> SystemInformation:
         """Validate the central configuration."""
@@ -756,7 +746,7 @@ class CentralUnit(
             and (from_start or current_state in (CentralState.RUNNING, CentralState.DEGRADED))
         ):
             degraded_interfaces = self._build_degraded_interfaces_map()
-            # Another interface is lost or back: the state is the same, but the consumer shows the
+            # Another interface is lost or back: the state is the same, but the consumer can show the
             # interfaces, and the availability of the hub depends on one of them
             is_changed = (
                 current_state == CentralState.DEGRADED
@@ -892,6 +882,12 @@ class CentralUnit(
                     return False
             return not self._config.enable_xml_rpc_server or await self._start_xml_rpc_server()
 
+    async def _release_current_xml_rpc_server(self) -> None:
+        """Release the XML-RPC server this central is registered with."""
+        if (server := self._xml_rpc_server) is not None:
+            self._xml_rpc_server = None
+            await self._release_xml_rpc_server(server=server)
+
     async def _release_resources(self) -> None:
         """Release what belongs to this process. Needs no answer from the backend."""
         if self._client_coordinator.has_clients:
@@ -902,7 +898,7 @@ class CentralUnit(
             self._run_stop_step(
                 name="close JSON-RPC client", step=self._json_rpc_client.stop, wait_time=STOP_STEP_TIMEOUT
             ),
-            self._run_stop_step(name="release XML-RPC server", step=self._release_xml_rpc_server),
+            self._run_stop_step(name="release XML-RPC server", step=self._release_current_xml_rpc_server),
         )
 
         _LOGGER.debug("STOP: Removing instance")
@@ -941,17 +937,16 @@ class CentralUnit(
         # Tasks that were created by the steps before, e.g. by a last event
         await self.looper.cancel_tasks_and_wait(wait_time=STOP_STEP_TIMEOUT)
         # A failed sign-off is an incident, too. The delayed save would keep this central alive until it runs.
-        await self._run_stop_step(name="save incidents", step=self._cache_coordinator.incident_store.flush)
+        await self._run_stop_step(
+            name="save incidents", step=self._cache_coordinator.incident_store.flush, wait_time=STOP_STEP_TIMEOUT
+        )
         _LOGGER.debug("STOP: Resources of central %s released", self.name)
 
-    async def _release_xml_rpc_server(self) -> None:
+    async def _release_xml_rpc_server(self, *, server: rpc.AsyncXmlRpcServer) -> None:
         """Unregister from the XML-RPC server, and stop it if no other central uses it."""
-        if (xml_rpc_server := self._xml_rpc_server) is None:
-            return
-        self._xml_rpc_server = None
-        xml_rpc_server.remove_central(central=self)
-        if xml_rpc_server.no_central_assigned:
-            await xml_rpc_server.stop(only_if_unused=True)
+        server.remove_central(central=self)
+        if server.no_central_assigned:
+            await server.stop(only_if_unused=True)
             _LOGGER.debug("RELEASE_XML_RPC_SERVER: Server stopped")
         else:
             _LOGGER.debug("RELEASE_XML_RPC_SERVER: Server NOT stopped. Another central is still registered")
@@ -1086,10 +1081,40 @@ class CentralUnit(
             return False
         # No suspension between the start of the server and the registration, see AsyncXmlRpcServer.stop
         server.add_central(central=self)
-        await self._release_xml_rpc_server()
+        # Known before the former one is released: a stop that interrupts it releases this one, too
         self._xml_rpc_server = server
         self._listen_port_xml_rpc = server.listen_port
+        if former_server is not None:
+            await self._release_xml_rpc_server(server=former_server)
         return True
+
+    async def _stop(self) -> None:
+        """Run the steps of the stop."""
+        _LOGGER.debug("STOP: Central %s is %s", self.name, self.state)
+        if self.state == CentralState.STOPPED:
+            _LOGGER.debug("STOP: Central %s is already stopped", self.name)
+            return
+
+        # Transition to STOPPED directly (no intermediate STOPPING state in CentralState)
+        _LOGGER.debug("STOP: Stopping Central %s", self.name)
+        if (start_task := self._start_task) is not None and not start_task.done():
+            start_task.cancel()
+            await asyncio.wait((start_task,), timeout=STOP_STEP_TIMEOUT)
+
+        try:
+            async with asyncio.timeout(STOP_TIMEOUT):
+                await self._sign_off()
+        except TimeoutError:
+            _LOGGER.warning("STOP: Central %s is stopped without waiting any longer", self.name)  # i18n-log: ignore
+        finally:
+            await self._release_resources()
+
+        # Transition central state machine to STOPPED
+        if self._central_state_machine.can_transition_to(target=CentralState.STOPPED):
+            self._central_state_machine.transition_to(
+                target=CentralState.STOPPED,
+                reason="stop() completed",
+            )
 
 
 def _get_new_data_points(

@@ -19,6 +19,8 @@
   interface is down. A central without clients is not available.
 - **A device whose descriptions could not be read is created later** instead of with missing entities. A device the CCU
   refuses to describe is created as before.
+- **A device the CCU reports with another version is read again**, e.g. after a firmware update while Home Assistant was
+  off. Devices that were deleted in that time are removed.
 - **A central that is `DEGRADED` publishes its state again** when another interface is lost or comes back.
 
 ### Fixed

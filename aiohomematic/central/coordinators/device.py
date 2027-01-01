@@ -1336,6 +1336,7 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
             self._coordinator_provider.cache_coordinator.remove_device_descriptions(
                 interface_id=interface_id, device_address=get_device_address(address=address)
             )
+            self._incomplete_devices.get(interface_id, set()).discard(get_device_address(address=address))
 
         await self._coordinator_provider.cache_coordinator.save_all(
             save_device_descriptions=True,
@@ -1764,7 +1765,11 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
         try:
             while any(self._incomplete_devices.values()):
                 await asyncio.sleep(_INCOMPLETE_DEVICES_RETRY_INTERVAL)
-                await self.check_and_create_devices_from_cache()
+                try:
+                    await self.check_and_create_devices_from_cache()
+                except Exception:
+                    # Nobody else starts this loop again for these devices
+                    _LOGGER.exception("RETRY_INCOMPLETE_DEVICES failed")  # i18n-log: ignore
                 # A short interruption is no issue for the user: report what the first retry did not solve
                 if not is_reported and (
                     issues := tuple(

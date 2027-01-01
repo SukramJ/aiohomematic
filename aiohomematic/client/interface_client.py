@@ -13,6 +13,7 @@ Public API
 
 import asyncio
 from collections.abc import Mapping
+import contextlib
 from datetime import datetime
 import logging
 import math
@@ -369,6 +370,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
             return ProxyInitState.DE_INIT_FAILED
 
         self._callback_url_released = True
+        self._registered_url = None
         self.modified_at = INIT_DATETIME
         return ProxyInitState.DE_INIT_SUCCESS
 
@@ -809,6 +811,11 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
             return ProxyInitState.INIT_FAILED
 
         await self.release_callback_url()
+        init_url = self._get_init_url()
+        if (former_url := self._registered_url) is not None and former_url != init_url:
+            # The own address has changed while the backend could not be reached to de-initialize
+            with contextlib.suppress(BaseHomematicException):
+                await self._backend.deinit_proxy(init_url=former_url)
 
         # Record modified_at before init to detect callback during init
         # This is used to work around VirtualDevices service bug where init()
@@ -817,10 +824,8 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         init_success = False
         try:
             self._ping_pong_tracker.clear()
-            init_url = self._get_init_url()
             _LOGGER.debug("PROXY_INIT: init('%s', '%s')", init_url, self.interface_id)
             await self._backend.init_proxy(init_url=init_url, interface_id=self._callback_id)
-            self._registered_url = init_url
             init_success = True
         except BaseHomematicException as bhexc:
             # Check if we received a callback during init (modified_at was updated)
@@ -849,6 +854,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
                 return ProxyInitState.INIT_FAILED
 
         if init_success:
+            self._registered_url = init_url
             self._state_machine.transition_to(target=ClientState.CONNECTED, reason="proxy initialized")
             self._mark_all_devices_forced_availability(forced_availability=ForcedDeviceAvailability.NOT_SET)
             _LOGGER.debug("PROXY_INIT: Proxy for %s initialized", self.interface_id)

@@ -1355,6 +1355,10 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
         if self._active_recoveries:
             return
 
+        # The last other interface was lost during this recovery. The only way out of FAILED is RECOVERING.
+        if recovered and self._state_machine is not None and self._state_machine.state == CentralState.FAILED:
+            self._transition_to_recovering()
+
         if not self._failed_interfaces:
             self._transition_to_running()
             self._in_failed_state = False

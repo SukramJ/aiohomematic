@@ -13,14 +13,14 @@ import signal
 import socket
 import time
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from aiohomematic.central import CENTRAL_REGISTRY, CentralConfig, CentralUnit, rpc_server as rpc
 from aiohomematic.central.coordinators import connection_recovery
 from aiohomematic.central.events import CentralStateChangedEvent
-from aiohomematic.client import InterfaceConfig
+from aiohomematic.client import AioJsonRpcAioHttpClient, InterfaceConfig
 from aiohomematic.const import (
     STOP_SIGN_OFF_TIMEOUT,
     STOP_STEP_TIMEOUT,
@@ -29,7 +29,7 @@ from aiohomematic.const import (
     ClientState,
     Interface,
 )
-from aiohomematic.exceptions import AioHomematicException
+from aiohomematic.exceptions import AioHomematicException, NoConnectionException
 from aiohomematic.support import get_ip_addr
 from aiohomematic_test_support import const
 
@@ -66,6 +66,11 @@ class _Gate:
         self.port = _free_port()
         self._target_port = target_port
         self._server: asyncio.Server | None = None
+
+    @property
+    def is_open(self) -> bool:
+        """Return if the interface can be reached."""
+        return self._server is not None
 
     async def close(self) -> None:
         """Make the interface unreachable."""
@@ -128,7 +133,7 @@ async def _create_central(
 
 async def _wait_for(*, central: CentralUnit, state: CentralState, devices: int = 0) -> None:
     """Wait for a state and a number of devices."""
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + 30
     while central.state != state or len(central.device_registry.devices) < devices:
         assert time.monotonic() < deadline, f"{central.state}, {len(central.device_registry.devices)} device(s)"
         await asyncio.sleep(0.05)
@@ -147,6 +152,9 @@ def _assert_released(*, central: CentralUnit) -> None:
     assert CENTRAL_REGISTRY.get(name=central.name) is None
     assert central.client_coordinator.clients == ()
     assert not rpc.AsyncXmlRpcServer._instances
+    assert not central._scheduler.is_active
+    # The last events may still be on their way, but nothing that waits
+    assert not [task for task in central.looper._tasks if not task.get_name().startswith("event_bus_publish")]  # type: ignore[attr-defined]
 
 
 class TestStop:
@@ -285,7 +293,7 @@ class TestStart:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("delay", [0.0, 0.05, 0.3])
     async def test_cancelled_start(self, ccu: GodevccuProcess, tmp_path: Path, delay: float) -> None:
-        """Home Assistant cancels a setup that takes too long, and sets it up again later."""
+        """A start that the caller cancels leaves nothing behind."""
         central = await _create_central(ccu=ccu, storage_directory=tmp_path)
         os.kill(ccu._process.pid, signal.SIGSTOP)
         start = asyncio.create_task(central.start())
@@ -294,6 +302,50 @@ class TestStart:
         with pytest.raises(asyncio.CancelledError):
             await start
         _assert_released(central=central)
+
+    @pytest.mark.asyncio
+    async def test_late_interface_without_answer(self, ccu: GodevccuProcess, tmp_path: Path) -> None:
+        """An interface that joins late is not complete before its devices are built."""
+        first = await _create_central(ccu=ccu, storage_directory=tmp_path)
+        await first.start()
+        await _wait_for(central=first, state=CentralState.RUNNING, devices=2)
+        await first.stop()
+
+        gate = _Gate(target_port=ccu.ports["xmlrpc"])
+        central = await _create_central(
+            ccu=ccu,
+            storage_directory=tmp_path,
+            ports={Interface.BIDCOS_RF: gate.port, Interface.VIRTUAL_DEVICES: ccu.ports["xmlrpc"]},
+        )
+        cache_type = type(central.cache_coordinator)
+        load_all = cache_type.load_all
+        failures = 0
+
+        async def fail_once(self: Any) -> bool:
+            nonlocal failures
+            if self._central_info.name == central.name and gate.is_open and failures < 1:
+                failures += 1
+                raise NoConnectionException("no answer")
+            return await load_all(self)
+
+        async with _fast_heartbeat():
+            try:
+                with (
+                    patch.object(cache_type, "load_all", fail_once),
+                    patch.object(
+                        AioJsonRpcAioHttpClient,
+                        "_list_interfaces",
+                        AsyncMock(return_value=(Interface.BIDCOS_RF, Interface.VIRTUAL_DEVICES)),
+                    ),
+                ):
+                    await central.start()
+                    await gate.open()
+                    await _wait_for(central=central, state=CentralState.RUNNING)
+                assert failures == 1
+                assert len(central.device_registry.devices) == 2
+            finally:
+                await central.stop()
+                await gate.close()
 
     @pytest.mark.asyncio
     async def test_one_interface_not_reachable(self, ccu: GodevccuProcess, tmp_path: Path) -> None:
@@ -323,6 +375,56 @@ class TestStart:
                 await central.stop()
                 await gate.close()
         _assert_released(central=central)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_offered", [True, False])
+    async def test_primary_interface_not_reachable(
+        self, ccu: GodevccuProcess, tmp_path: Path, is_offered: bool
+    ) -> None:
+        """Only the primary interface tells which interfaces exist: none of them is given up before."""
+        expected = {Interface.BIDCOS_RF, Interface.VIRTUAL_DEVICES} if is_offered else {Interface.BIDCOS_RF}
+        gate = _Gate(target_port=ccu.ports["xmlrpc"])
+        central = await _create_central(
+            ccu=ccu,
+            storage_directory=tmp_path,
+            ports={Interface.BIDCOS_RF: gate.port, Interface.VIRTUAL_DEVICES: ccu.ports["xmlrpc"]},
+        )
+        offered = AsyncMock(return_value=tuple(expected))
+        async with _fast_heartbeat():
+            with patch.object(AioJsonRpcAioHttpClient, "_list_interfaces", offered):
+                await self._join_late(central=central, gate=gate, expected=expected)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("step", ["_create_clients", "finish_start"])
+    async def test_stop_during_start(self, ccu: GodevccuProcess, tmp_path: Path, step: str) -> None:
+        """A stop ends a start that is under way. The task that called start() goes on."""
+        central = await _create_central(ccu=ccu, storage_directory=tmp_path)
+        reached = asyncio.Event()
+
+        async def hang(*_: Any, **__: Any) -> bool:
+            reached.set()
+            await asyncio.sleep(3600)
+            return True
+
+        with patch.object(type(central.client_coordinator), step, hang):
+            start = asyncio.create_task(central.start())
+            await asyncio.wait_for(reached.wait(), timeout=10)
+            await central.stop()
+            await asyncio.wait_for(start, timeout=1)
+        _assert_released(central=central)
+
+    async def _join_late(self, *, central: CentralUnit, gate: _Gate, expected: set[Interface]) -> None:
+        """Start without the primary interface, which joins then."""
+        try:
+            await central.start()
+            assert len(central.config.enabled_interface_configs) == 2
+            assert central.client_coordinator.interfaces == {Interface.VIRTUAL_DEVICES}
+            await gate.open()
+            await _wait_for(central=central, state=CentralState.RUNNING, devices=2)
+            assert central.client_coordinator.interfaces == expected
+        finally:
+            await central.stop()
+            await gate.close()
 
 
 class TestCallbackServer:

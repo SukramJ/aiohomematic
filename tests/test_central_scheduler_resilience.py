@@ -88,10 +88,19 @@ async def test_json_issue_is_probed() -> None:
     setup = _Setup(clients=(_client(interface=Interface.HMIP_RF),))
     setup.connection_state.add_issue(issuer=MagicMock(spec=AioJsonRpcAioHttpClient), iid="http://ccu")
     assert setup.connection_state.has_json_issue
-    await setup.run()
+    with patch.object(scheduler_module, "SCHEDULER_PROBE_INTERVAL", 3600):
+        await setup.run()
     assert "_check_connection" in setup.calls
-    assert "hub_1" in setup.calls
-    assert "hub_2" not in setup.calls
+    assert setup.calls.count("hub_1") + setup.calls.count("hub_2") == 1
+
+
+async def test_probe_reaches_every_job() -> None:
+    """A job that is always due and makes no request must not take every probe."""
+    setup = _Setup(clients=(_client(interface=Interface.HMIP_RF),))
+    setup.connection_state.add_issue(issuer=MagicMock(spec=AioJsonRpcAioHttpClient), iid="http://ccu")
+    with patch.object(scheduler_module, "SCHEDULER_PROBE_INTERVAL", 0.02):
+        await setup.run(seconds=0.5)
+    assert {"hub_1", "hub_2"} <= set(setup.calls)
 
 
 @pytest.mark.parametrize(("available", "expected"), [(True, True), (False, False)])

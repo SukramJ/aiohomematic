@@ -15,6 +15,7 @@ The ClientCoordinator provides:
 """
 
 import asyncio
+from collections.abc import Set as AbstractSet
 import logging
 from typing import Final
 
@@ -60,6 +61,7 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
         "_coordinator_provider",
         "_event_bus_provider",
         "_finish_start_lock",
+        "_finished_interface_ids",
         "_health_tracker",
         "_last_failure_interface_id",
         "_last_failure_reason",
@@ -105,6 +107,8 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
         self._clients: Final[dict[str, ClientProtocol]] = {}
         self._clients_started: bool = False
         self._finish_start_lock: Final = asyncio.Lock()
+        # Interfaces whose devices are built. The state of the client does not tell: a reconnect changes it, too.
+        self._finished_interface_ids: Final[set[str]] = set()
         self._primary_client: ClientProtocol | None = None
 
         # Track last failure for propagation to central state machine
@@ -167,11 +171,11 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
 
     @property
     def missing_interface_ids(self) -> tuple[str, ...]:
-        """Return the enabled interfaces without a client, because they could not be reached."""
+        """Return the enabled interfaces whose start is not finished, e.g. because they could not be reached."""
         return tuple(
             config.interface_id
             for config in self._config_provider.config.enabled_interface_configs
-            if config.interface_id not in self._clients
+            if config.interface_id not in self._clients or config.interface_id not in self._finished_interface_ids
         )
 
     @property
@@ -201,8 +205,8 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
 
         """
         async with self._finish_start_lock:
-            new_clients = tuple(client for client in self._clients.values() if client.state == ClientState.INITIALIZED)
-            if self._clients_started and not new_clients:
+            new_interface_ids = self._clients.keys() - self._finished_interface_ids
+            if self._clients_started and not new_interface_ids:
                 return True
 
             if primary_client := self.primary_client:
@@ -227,7 +231,7 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
                 return False
 
             # Initialize clients (sets them to CONNECTED state)
-            await self._init_clients(clients=new_clients)
+            await self._init_clients(interface_ids=new_interface_ids)
 
             # Create devices from cache BEFORE hub init - required for sysvar-to-channel association
             await self._coordinator_provider.device_coordinator.check_and_create_devices_from_cache()
@@ -240,6 +244,7 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
             # Initialize hub (requires connected clients and devices to fetch programs/sysvars)
             await self._coordinator_provider.hub_coordinator.init_hub()
 
+            self._finished_interface_ids.update(new_interface_ids & self._clients.keys())
             self._clients_started = True
             return True
 
@@ -406,6 +411,7 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
 
             _LOGGER.debug("STOP_CLIENTS: Clearing existing clients.")
             self._clients.clear()
+            self._finished_interface_ids.clear()
             self._clients_started = False
             self._primary_client = None
 
@@ -598,7 +604,8 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
             if interface_config.interface not in PRIMARY_CLIENT_CANDIDATE_INTERFACES:
                 if (
                     self.primary_client is not None
-                    and interface_config.interface not in self.primary_client.system_information.available_interfaces
+                    and (available_interfaces := self.primary_client.system_information.available_interfaces)
+                    and interface_config.interface not in available_interfaces
                 ):
                     _LOGGER.error(
                         i18n.tr(
@@ -674,11 +681,14 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
                 return client
         return candidates[0] if candidates else None
 
-    async def _init_clients(self, *, clients: tuple[ClientProtocol, ...]) -> None:
-        """Initialize the clients."""
-        # First pass: remove unavailable interfaces (must be sequential - modifies dict)
-        for client in clients:
-            if client.interface not in self._system_info_provider.system_information.available_interfaces:
+    async def _init_clients(self, *, interface_ids: AbstractSet[str]) -> None:
+        """Initialize the clients of these interfaces."""
+        # First pass: remove unavailable interfaces (must be sequential - modifies dict).
+        # Only the primary client knows the interfaces. Without it the list is empty, which says nothing
+        # about the others. They are checked when it joins, so this pass concerns all clients.
+        available_interfaces = self._system_info_provider.system_information.available_interfaces
+        for client in self.clients if available_interfaces else ():
+            if client.interface not in available_interfaces:
                 _LOGGER.debug(
                     "INIT_CLIENTS failed: Interface: %s is not available for the backend %s",
                     client.interface,
@@ -689,8 +699,14 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
                 for interface_config in self._config_provider.config.enabled_interface_configs:
                     if interface_config.interface_id == client.interface_id:
                         interface_config.disable()
+                self._health_tracker.unregister_client(interface_id=client.interface_id)
                 await client.stop()
-        clients = tuple(client for client in clients if client.interface_id in self._clients)
+        # A client that a reconnect has connected in the meantime is registered already
+        clients = tuple(
+            client
+            for client in self._clients.values()
+            if client.interface_id in interface_ids and client.state == ClientState.INITIALIZED
+        )
 
         # Second pass: drop registrations a previous process left behind. All interfaces use the
         # same callback URL, so this ends before the first of them registers.

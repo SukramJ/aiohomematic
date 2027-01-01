@@ -2533,7 +2533,8 @@ class TestConnectionRecoveryTcpCheckPortFallback:
     """Tests for _stage_tcp_check port determination fallback chain."""
 
     @pytest.mark.asyncio
-    async def test_stage_tcp_check_client_json_rpc_fallback(self) -> None:
+    @pytest.mark.parametrize(("json_port", "expected_port"), [(None, 80), (8181, 8181)])
+    async def test_stage_tcp_check_client_json_rpc_fallback(self, json_port: int | None, expected_port: int) -> None:
         """Test TCP check uses JSON-RPC port via client interface type fallback."""
         task_scheduler = Looper()
         event_bus = EventBus(task_scheduler=task_scheduler)
@@ -2541,7 +2542,7 @@ class TestConnectionRecoveryTcpCheckPortFallback:
         config = MagicMock()
         config.host = "127.0.0.1"
         config.tls = False
-        config.json_port = None
+        config.json_port = json_port
         config.timeout_config.reconnect_tcp_check_timeout = 0.02
         config.enabled_interface_configs = []
 
@@ -2590,11 +2591,12 @@ class TestConnectionRecoveryTcpCheckPortFallback:
             result = await coordinator._stage_tcp_check(interface_id="test")
 
         assert result is True
-        assert tcp_check_calls[0]["port"] == 80
+        assert tcp_check_calls[0]["port"] == expected_port
         coordinator.stop()
 
     @pytest.mark.asyncio
-    async def test_stage_tcp_check_json_rpc_port_from_config(self) -> None:
+    @pytest.mark.parametrize(("json_port", "expected_port"), [(None, 80), (8181, 8181)])
+    async def test_stage_tcp_check_json_rpc_port_from_config(self, json_port: int | None, expected_port: int) -> None:
         """Test TCP check uses JSON-RPC default port for CUxD from interface config."""
         task_scheduler = Looper()
         event_bus = EventBus(task_scheduler=task_scheduler)
@@ -2607,7 +2609,7 @@ class TestConnectionRecoveryTcpCheckPortFallback:
         config = MagicMock()
         config.host = "127.0.0.1"
         config.tls = False
-        config.json_port = None
+        config.json_port = json_port
         config.timeout_config.reconnect_tcp_check_timeout = 0.02
         config.enabled_interface_configs = [mock_interface_config]
 
@@ -2645,7 +2647,7 @@ class TestConnectionRecoveryTcpCheckPortFallback:
             result = await coordinator._stage_tcp_check(interface_id="test")
 
         assert result is True
-        assert tcp_check_calls[0]["port"] == 80
+        assert tcp_check_calls[0]["port"] == expected_port
         coordinator.stop()
 
     @pytest.mark.asyncio

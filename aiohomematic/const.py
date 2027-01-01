@@ -389,6 +389,9 @@ WAIT_FOR_CALLBACK: Final[int | None] = None
 SCHEDULER_NOT_STARTED_SLEEP: Final = 0.2 if _TEST_SPEEDUP else 10
 SCHEDULER_LOOP_SLEEP: Final = 0.2 if _TEST_SPEEDUP else 5
 
+# Pause between the jobs that go on while the JSON-RPC connection is down
+SCHEDULER_PROBE_INTERVAL: Final = 0.2 if _TEST_SPEEDUP else 5
+
 # Path
 HUB_SET_PATH_ROOT: Final = "hub/set"
 HUB_STATE_PATH_ROOT: Final = "hub/status"

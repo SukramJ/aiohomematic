@@ -154,24 +154,10 @@ class BasePersistentCache(ABC):
             DataOperationResult indicating success/skip/failure/version_mismatch.
 
         """
-        _LOGGER.debug("CACHE_LOAD: Starting load for %s", self.storage_key)
+        result = await self._load()
+        # Not before: a cancelled load knows nothing about the file, and a save must not replace it
         self._is_loaded = True
-        try:
-            data = await self._storage.load()
-        except Exception:
-            _LOGGER.exception("CACHE: Failed to load %s", self.storage_key)  # i18n-log: ignore
-            return DataOperationResult.LOAD_FAIL
-
-        if data is None:
-            _LOGGER.debug("CACHE_LOAD: No data found for %s", self.storage_key)
-            return DataOperationResult.NO_LOAD
-
-        try:
-            return await self._load_data(data=data)
-        except Exception:
-            _LOGGER.exception("CACHE: Failed to process the content of %s", self.storage_key)  # i18n-log: ignore
-            self._clear_content()
-            return DataOperationResult.LOAD_FAIL
+        return result
 
     async def save(self) -> DataOperationResult:
         """
@@ -246,6 +232,26 @@ class BasePersistentCache(ABC):
             Empty dict structure for this cache type.
 
         """
+
+    async def _load(self) -> DataOperationResult:
+        """Read the file and take its content over."""
+        _LOGGER.debug("CACHE_LOAD: Starting load for %s", self.storage_key)
+        try:
+            data = await self._storage.load()
+        except Exception:
+            _LOGGER.exception("CACHE: Failed to load %s", self.storage_key)  # i18n-log: ignore
+            return DataOperationResult.LOAD_FAIL
+
+        if data is None:
+            _LOGGER.debug("CACHE_LOAD: No data found for %s", self.storage_key)
+            return DataOperationResult.NO_LOAD
+
+        try:
+            return await self._load_data(data=data)
+        except Exception:
+            _LOGGER.exception("CACHE: Failed to process the content of %s", self.storage_key)  # i18n-log: ignore
+            self._clear_content()
+            return DataOperationResult.LOAD_FAIL
 
     async def _load_data(self, *, data: dict[str, Any]) -> DataOperationResult:
         """Check the version of the loaded data, migrate it if needed and take it over."""

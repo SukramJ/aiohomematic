@@ -37,6 +37,7 @@ from aiohomematic.central.events.internal import (
 from aiohomematic.const import (
     SCHEDULER_LOOP_SLEEP,
     SCHEDULER_NOT_STARTED_SLEEP,
+    SCHEDULER_PROBE_INTERVAL,
     CentralState,
     DataRefreshType,
     DeviceFirmwareState,
@@ -805,10 +806,11 @@ class BackgroundScheduler:
 
         The jobs depend on the interface they use, not on the others: they check the connection of
         their client themselves. Only a JSON-RPC issue pauses them, because they share that
-        connection. One due job at a time goes on as a probe then: nothing but a successful
-        request ends the issue.
+        connection. One due job after the other goes on as a probe then, the longest overdue
+        first: nothing but a successful request ends the issue, and not every job makes one.
         """
         connection_issue_logged = False
+        next_probe = 0.0
         while self.is_active:
             if not self._is_operational:
                 _LOGGER.debug(
@@ -829,16 +831,14 @@ class BackgroundScheduler:
 
             # Execute ready jobs
             any_executed = False
-            probed = False
-            for job in self._scheduler_jobs:
+            for job in sorted(self._scheduler_jobs, key=lambda job: job.next_run):
                 if not self.is_active or not job.ready:
                     continue
 
                 if is_probe := self.has_connection_issue and job.name != "_check_connection":
-                    if probed:
-                        job.schedule_next_execution()
+                    if monotonic() < next_probe:
                         continue
-                    probed = True
+                    next_probe = monotonic() + SCHEDULER_PROBE_INTERVAL
 
                 try:
                     await job.run()
@@ -862,7 +862,8 @@ class BackgroundScheduler:
                 try:
                     next_due = min(job.next_run for job in self._scheduler_jobs)
                     # Sleep until the next task, capped at 1s for responsiveness
-                    delay = max(0.0, next_due - now)
+                    # Jobs that wait for the next probe are overdue
+                    delay = 1.0 if self.has_connection_issue else max(0.0, next_due - now)
                     await asyncio.sleep(min(1.0, delay))
                 except ValueError:
                     # No jobs configured; use default sleep

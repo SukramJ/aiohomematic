@@ -376,7 +376,7 @@ from aiohomematic.const import (
     WeekdayStr,
 )
 from aiohomematic.decorators import inspector
-from aiohomematic.exceptions import ClientException, ValidationException
+from aiohomematic.exceptions import BaseHomematicException, ValidationException
 from aiohomematic.interfaces import CustomDataPointProtocol, WeekProfileDataPointProtocol, WeekProfileProtocol
 from aiohomematic.model.schedule_models import (
     SCHEDULE_DOMAIN_CONTEXT_KEY,
@@ -451,10 +451,10 @@ _CLIMATE_MIN_SCHEDULER_TIME: Final = "00:00"
 """Minimum time value for schedule slots (start of day)."""
 
 _CLIMATE_SCHEDULE_SLOT_IN_RANGE: Final = range(1, 14)
-
-# Raw key of the weekdays after the two digits of the group: 01_WP_WEEKDAY
-_WEEKDAY_KEY_SUFFIX: Final = f"_WP_{ScheduleField.WEEKDAY.value}"
 """Range for all 13 schedule slots per weekday (1-13 inclusive)."""
+
+_SIMPLE_SCHEDULE_GROUPS: Final = range(1, 25)
+"""Range of the groups a SimpleSchedule can hold (1-24 inclusive)."""
 
 
 class WeekProfile[SCHEDULE_DICT_T](ABC, WeekProfileProtocol[SCHEDULE_DICT_T]):
@@ -607,6 +607,7 @@ class DefaultWeekProfile(WeekProfile[SimpleSchedule]):
     """
 
     __slots__ = (
+        "_is_current",
         "_is_loaded",
         "_unreadable_groups",
     )
@@ -617,7 +618,9 @@ class DefaultWeekProfile(WeekProfile[SimpleSchedule]):
         self._schedule_cache: SimpleSchedule = SimpleSchedule(entries={})
         # An empty cache says nothing about the CCU until the first successful read
         self._is_loaded: bool = False
-        # Active groups on the CCU that have no representation as SimpleScheduleEntry
+        # False as soon as a read fails: the schedule on the CCU can be another one then
+        self._is_current: bool = False
+        # Groups in use on the CCU that have no representation as SimpleScheduleEntry
         self._unreadable_groups: frozenset[int] = frozenset()
 
     @staticmethod
@@ -703,7 +706,7 @@ class DefaultWeekProfile(WeekProfile[SimpleSchedule]):
         # Clear unused groups (1-24) so that deleted entries are deactivated on the CCU.
         # put_paramset only updates keys that are sent, so we must explicitly zero out
         # WEEKDAY and TARGET_CHANNELS for groups not in the schedule.
-        for group_no in range(1, 25):
+        for group_no in _SIMPLE_SCHEDULE_GROUPS:
             if group_no not in schedule_data.entries:
                 raw_schedule[f"{group_no:02d}_WP_{ScheduleField.WEEKDAY.value}"] = 0
                 raw_schedule[f"{group_no:02d}_WP_{ScheduleField.TARGET_CHANNELS.value}"] = 0
@@ -756,7 +759,7 @@ class DefaultWeekProfile(WeekProfile[SimpleSchedule]):
         # Convert intermediate format to SimpleSchedule
         entries: dict[int, SimpleScheduleEntry] = {}
         for group_no, group_data in intermediate_data.items():
-            if is_schedule_active(group_data=group_data):
+            if group_no in _SIMPLE_SCHEDULE_GROUPS and is_schedule_active(group_data=group_data):
                 try:
                     entries[group_no] = convert_raw_group_to_simple_entry(group_data=group_data, domain=domain)
                 except (ValueError, KeyError) as ex:
@@ -840,12 +843,12 @@ class DefaultWeekProfile(WeekProfile[SimpleSchedule]):
 
         Raises:
             ValidationError: If schedule_data violates domain-specific constraints
-            ValidationException: If the schedule was never read and cannot be read now, or holds
-                entries the caller could not know
+            ValidationException: If the last read failed and the schedule cannot be read now
+                either, or if the save would delete or replace entries the caller could not know
 
         Note:
             The schedule replaces the one on the CCU: groups that are not in it are cleared,
-            except the active ones that could not be converted.
+            except those in use that could not be converted.
 
             The cache is NOT updated optimistically. The cache will be refreshed
             from CCU when CONFIG_PENDING = False is received, ensuring consistency
@@ -867,15 +870,27 @@ class DefaultWeekProfile(WeekProfile[SimpleSchedule]):
             context={SCHEDULE_DOMAIN_CONTEXT_KEY: self._data_point.category},
         )
 
-        if not self._is_loaded:
+        if not self._is_current:
+            known_entries = self._schedule_cache.entries
             await self._load_schedule()
-            if set(self._schedule_cache.entries) - set(schedule_data.entries):
+            if any(
+                entry not in (known_entries.get(group_no), schedule_data.entries.get(group_no))
+                for group_no, entry in self._schedule_cache.entries.items()
+            ):
                 raise ValidationException(
                     i18n.tr(
                         key="exception.model.week_profile.schedule.read_late",
                         name=self._device.name,
                     )
                 )
+        if hidden_groups := self._unreadable_groups & set(schedule_data.entries):
+            raise ValidationException(
+                i18n.tr(
+                    key="exception.model.week_profile.schedule.hidden_entries",
+                    name=self._device.name,
+                    entries=", ".join(str(group_no) for group_no in sorted(hidden_groups)),
+                )
+            )
 
         # Filter raw schedule to only the fields this device actually advertises.
         # Why: devices like HmIP-DLD omit several WP_* parameters (CONDITION, ASTRO_*,
@@ -888,8 +903,9 @@ class DefaultWeekProfile(WeekProfile[SimpleSchedule]):
         raw_schedule = _filter_raw_schedule_by_supported_fields(
             raw_schedule=raw_schedule, supported_fields=self.supported_schedule_fields
         )
-        kept_groups = self._unreadable_groups - set(schedule_data.entries)
-        raw_schedule = {key: value for key, value in raw_schedule.items() if int(key[:2]) not in kept_groups}
+        raw_schedule = {
+            key: value for key, value in raw_schedule.items() if _get_group_no(key=key) not in self._unreadable_groups
+        }
 
         # Write to device - cache will be updated via CONFIG_PENDING event
         await self._client.put_paramset(
@@ -908,13 +924,13 @@ class DefaultWeekProfile(WeekProfile[SimpleSchedule]):
                 paramset_key=ParamsetKey.MASTER,
                 convert_from_pd=True,
             )
-        except ClientException as cex:
+        except BaseHomematicException as bhexc:
             raise ValidationException(
                 i18n.tr(
                     key="exception.model.week_profile.schedule.not_readable",
                     name=self._device.name,
                 )
-            ) from cex
+            ) from bhexc
 
         if not (schedule := self._convert_schedule_entries(values=raw_data)):
             raise ValidationException(
@@ -933,13 +949,20 @@ class DefaultWeekProfile(WeekProfile[SimpleSchedule]):
             ValidationException: If the schedule cannot be read
 
         """
+        self._is_current = False
         raw_schedule = await self._get_raw_schedule()
         new_schedule = self.convert_raw_to_dict_schedule(raw_schedule=raw_schedule, domain=self.category)
 
-        active_groups = {
-            int(key[:2]) for key, value in raw_schedule.items() if key[2:] == _WEEKDAY_KEY_SUFFIX and int(value)
+        weekdays = {
+            _get_group_no(key=key): int(value)
+            for key, value in raw_schedule.items()
+            if key.endswith(f"_WP_{ScheduleField.WEEKDAY.value}")
         }
-        unreadable_groups = frozenset(active_groups - set(new_schedule.entries))
+        # A group without an answer for its weekdays can be in use as well
+        used_groups = {
+            group_no for group_no in (_get_group_no(key=key) for key in raw_schedule) if weekdays.get(group_no, 1)
+        }
+        unreadable_groups = frozenset(used_groups - set(new_schedule.entries))
         if unreadable_groups - self._unreadable_groups:
             _LOGGER.warning(
                 i18n.tr(
@@ -949,7 +972,7 @@ class DefaultWeekProfile(WeekProfile[SimpleSchedule]):
                 )
             )
         self._unreadable_groups = unreadable_groups
-        self._is_loaded = True
+        self._is_current = self._is_loaded = True
 
         old_schedule = self._schedule_cache
         self._schedule_cache = new_schedule
@@ -1325,13 +1348,13 @@ class ClimateWeekProfile(WeekProfile[ClimateSchedule]):
                 convert_from_pd=True,
             )
             raw_schedule = {key: value for key, value in raw_data.items() if SCHEDULER_PROFILE_PATTERN.match(key)}
-        except ClientException as cex:
+        except BaseHomematicException as bhexc:
             raise ValidationException(
                 i18n.tr(
                     key="exception.model.week_profile.schedule.not_readable",
                     name=self._device.name,
                 )
-            ) from cex
+            ) from bhexc
         return raw_schedule
 
     async def _get_schedule_profile(self) -> ClimateSchedule:
@@ -1686,6 +1709,11 @@ def _convert_raw_schedule_value(*, field: ScheduleField, value: Any) -> Any:
         return _bitwise_to_list(value=int_value, enum_class=ScheduleActorChannel)
     # ASTRO_OFFSET, DURATION_FACTOR, FIXED_HOUR, FIXED_MINUTE, RAMP_TIME_FACTOR
     return int_value
+
+
+def _get_group_no(*, key: str) -> int:
+    """Return the group number of a raw schedule key such as ``01_WP_WEEKDAY``."""
+    return int(key.split("_", maxsplit=1)[0])
 
 
 def _extract_supported_schedule_fields(*, master_paramset: Mapping[str, Any]) -> frozenset[ScheduleField]:

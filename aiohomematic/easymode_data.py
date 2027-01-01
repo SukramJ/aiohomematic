@@ -199,7 +199,7 @@ class _EasymodeStore:
             raw_json = gzip.decompress(data_bytes)
             result: dict[str, Any] = json.loads(raw_json)
         except (ImportError, OSError, EOFError, zlib.error, ValueError) as err:
-            # A consumer works without it, but with technical names only
+            # A consumer works without it, but without the groups and presets of the forms
             _LOGGER.warning("Failed to load %s/%s: %s", _DATA_PACKAGE, _ARCHIVE_FILENAME, err)  # i18n-log: ignore
             return None
         else:

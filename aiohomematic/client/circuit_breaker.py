@@ -74,6 +74,7 @@ from aiohomematic.const import CircuitState
 from aiohomematic.metrics import MetricKeys, emit_counter
 from aiohomematic.property_decorators import DelegatedProperty
 from aiohomematic.store.types import IncidentSeverity, IncidentType
+from aiohomematic.support import changed_within_seconds
 
 if TYPE_CHECKING:
     from aiohomematic.central import CentralConnectionState
@@ -195,11 +196,11 @@ class CircuitBreaker:
 
         if self._state == CircuitState.OPEN:
             # Check if recovery timeout has elapsed
-            if self._last_failure_time:
-                elapsed = (datetime.now() - self._last_failure_time).total_seconds()
-                if elapsed >= self._config.recovery_timeout:
-                    self._transition_to(new_state=CircuitState.HALF_OPEN)
-                    return True
+            if self._last_failure_time and not changed_within_seconds(
+                last_change=self._last_failure_time, max_age=self._config.recovery_timeout
+            ):
+                self._transition_to(new_state=CircuitState.HALF_OPEN)
+                return True
             return False
 
         # HALF_OPEN - allow one request through

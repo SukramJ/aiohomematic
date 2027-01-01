@@ -19,7 +19,7 @@ from datetime import datetime
 import logging
 from typing import Final
 
-from aiohomematic.central.events import DeviceRemovedEvent
+from aiohomematic.central.events import DataPointValueReceivedEvent, DeviceRemovedEvent
 from aiohomematic.central.events.internal import CacheInvalidatedEvent, DataFetchCompletedEvent, DataFetchOperation
 from aiohomematic.const import (
     FILE_CALLBACK_ID,
@@ -90,6 +90,7 @@ class CacheCoordinator(SessionRecorderProviderProtocol, CacheProviderForMetricsP
     __slots__ = (
         "_callback_id_store",
         "_central_info",
+        "_client_provider",
         "_data_cache",
         "_device_descriptions_registry",
         "_device_details_cache",
@@ -99,6 +100,7 @@ class CacheCoordinator(SessionRecorderProviderProtocol, CacheProviderForMetricsP
         "_paramset_descriptions_registry",
         "_persistent_caches_loaded",
         "_session_recorder",
+        "_unsubscribe_events",
         "_unsubscribers",
     )
 
@@ -134,6 +136,7 @@ class CacheCoordinator(SessionRecorderProviderProtocol, CacheProviderForMetricsP
         """
         self._central_info: Final = central_info
         self._event_bus_provider: Final = event_bus_provider
+        self._client_provider: Final = client_provider
 
         # Create storage instances for persistent caches
         device_storage = storage_factory.create_storage(
@@ -198,6 +201,7 @@ class CacheCoordinator(SessionRecorderProviderProtocol, CacheProviderForMetricsP
 
         # Subscribe to events for decoupled cache management
         self._unsubscribers: list[Callable[[], None]] = []
+        self._unsubscribe_events: Callable[[], None] | None = None
 
         # Subscribe to device removal events for cache invalidation
         self._unsubscribers.append(
@@ -297,6 +301,11 @@ class CacheCoordinator(SessionRecorderProviderProtocol, CacheProviderForMetricsP
 
         """
         _LOGGER.debug("LOAD_ALL: Loading caches for %s", self._central_info.name)
+        # Values that arrive until the devices are built: nobody else receives them, and the snapshot is older
+        if self._unsubscribe_events is None:
+            self._unsubscribe_events = self._event_bus_provider.event_bus.subscribe(
+                event_type=DataPointValueReceivedEvent, event_key=None, handler=self._on_value_received
+            )
         is_loaded = await self.load_persistent_caches()
         # They come from the backend, so they are also needed when the files are of no use
         await self._device_details_cache.load()
@@ -441,12 +450,14 @@ class CacheCoordinator(SessionRecorderProviderProtocol, CacheProviderForMetricsP
         creation takes longer than MAX_CACHE_AGE.
         """
         self._data_cache.set_initialization_complete()
+        self._stop_listening_for_values()
 
     def stop(self) -> None:
         """Stop the coordinator and unsubscribe from events."""
         for unsub in self._unsubscribers:
             unsub()
         self._unsubscribers.clear()
+        self._stop_listening_for_values()
 
     async def _load_persistent_caches(self) -> bool:
         """Load both caches and clear both if one of them cannot be used."""
@@ -530,3 +541,19 @@ class CacheCoordinator(SessionRecorderProviderProtocol, CacheProviderForMetricsP
         self._device_descriptions_registry.remove_device(device=removal_info)  # type: ignore[arg-type]
         self._paramset_descriptions_registry.remove_device(device=removal_info)  # type: ignore[arg-type]
         self._device_details_cache.remove_device(device=removal_info)  # type: ignore[arg-type]
+
+    def _on_value_received(self, *, event: DataPointValueReceivedEvent) -> None:
+        """Keep the snapshot up to date while the devices are built."""
+        if self._client_provider.has_client(interface_id=event.dpk.interface_id):
+            self._data_cache.add_event_value(
+                interface=self._client_provider.get_client(interface_id=event.dpk.interface_id).interface,
+                channel_address=event.dpk.channel_address,
+                parameter=event.dpk.parameter,
+                value=event.value,
+            )
+
+    def _stop_listening_for_values(self) -> None:
+        """Stop listening: the devices exist and receive their values."""
+        if self._unsubscribe_events is not None:
+            self._unsubscribe_events()
+            self._unsubscribe_events = None

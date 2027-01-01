@@ -409,6 +409,8 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
                     # Do we check for duplicates here? For now, we do.
                     if self.device_registry.has_device(address=device_address):
                         continue
+                    # A device takes milliseconds: without a turn for others, hundreds block the loop for seconds
+                    await asyncio.sleep(0)
                     device: DeviceProtocol | None = None
                     try:
                         context = DeviceContext(
@@ -470,7 +472,18 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
         _LOGGER.debug("CREATE_DEVICES: Finished creating devices for %s", self._central_info.name)
 
         if new_devices:
-            await asyncio.gather(*(device.finalize_init() for device in new_devices))
+            for device, result in zip(
+                devices := tuple(new_devices),
+                await asyncio.gather(*(device.finalize_init() for device in devices), return_exceptions=True),
+                strict=True,
+            ):
+                if isinstance(result, Exception):
+                    # The devices are registered, so they would not be announced a second time
+                    _LOGGER.error(  # i18n-log: ignore
+                        "CREATE_DEVICES: Initial values of %s failed: %s",
+                        device.address,
+                        extract_exc_args(exc=result),
+                    )
             new_dps: dict[DataPointCategory, Any] = _get_new_data_points(new_devices=new_devices)
             new_dps[DataPointCategory.EVENT_GROUP] = _get_new_event_groups(new_devices=new_devices)
             self._coordinator_provider.event_coordinator.publish_system_event(
@@ -533,6 +546,7 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
                 and device.interface_id == interface_id
             )
             or device_descriptions.has_address(interface_id=interface_id, address=address)
+            or get_device_address(address=address) in self._delayed_device_descriptions.get(interface_id, {})
         }
         if not known:
             return
@@ -550,6 +564,9 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
             return
 
         if gone := tuple(address for address, device_address in known.items() if device_address not in listed):
+            # Also those that wait for the user
+            for address in gone:
+                self._delayed_device_descriptions.get(interface_id, {}).pop(known[address], None)
             await self._delete_devices(interface_id=interface_id, addresses=gone)
 
         # Only channels are gone, the device itself is still there: take over its new structure

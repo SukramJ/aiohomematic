@@ -188,13 +188,18 @@ def get_tls_context(*, verify_tls: bool) -> ssl.SSLContext:
     return _DEFAULT_SSL_CONTEXT if verify_tls else _DEFAULT_NO_VERIFY_SSL_CONTEXT
 
 
-def changed_within_seconds(*, last_change: datetime, max_age: int = MAX_CACHE_AGE) -> bool:
-    """DataPoint has been modified within X seconds."""
+def changed_within_seconds(*, last_change: datetime, max_age: float = MAX_CACHE_AGE) -> bool:
+    """
+    Return if the change is less than X seconds old.
+
+    A change in the future is none: the clock was set back since, by an hour at the end of the
+    daylight saving time. Everything would count as recent for that long.
+    """
     if last_change == INIT_DATETIME:
         return False
     # total_seconds(), not seconds: the latter drops whole days, so a change from
     # exactly 24 h ago would count as recent.
-    return (datetime.now() - last_change).total_seconds() < max_age
+    return 0 <= (datetime.now() - last_change).total_seconds() < max_age
 
 
 def find_free_port() -> int:

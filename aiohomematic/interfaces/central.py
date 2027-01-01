@@ -735,6 +735,10 @@ class EventSubscriptionManagerProtocol(Protocol):
     def add_data_point_subscription(self, *, data_point: Any) -> None:
         """Add an event subscription for a data point."""
 
+    @abstractmethod
+    def remove_data_point_subscription(self, *, data_point: Any) -> None:
+        """End the event subscriptions of a removed data point."""
+
 
 @runtime_checkable
 class RpcServerCentralProtocol(Protocol):

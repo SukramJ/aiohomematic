@@ -42,6 +42,11 @@
 - **A system variable of the type text that was deleted on the CCU is removed**, like those of the other types. It also
   follows a change of its marker for extended system variables now.
 - **The configured JSON-RPC port is used** to check if the CCU can be reached again.
+- **A schedule that could not be read was shown as empty, and saving it deleted the entries on the CCU** (switches,
+  lights, covers, valves and locks). Reading it now reports the failure, and nothing is saved before the schedule is
+  known. An entry that cannot be shown stays on the CCU, and a warning names it.
+- **A damaged data archive of openccu-data no longer stops the creation of devices.** The translated names are missing,
+  and a warning names the file.
 
 # Version 2026.12.17 (2026-12-31)
 

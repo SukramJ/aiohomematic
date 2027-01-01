@@ -451,6 +451,9 @@ _CLIMATE_MIN_SCHEDULER_TIME: Final = "00:00"
 """Minimum time value for schedule slots (start of day)."""
 
 _CLIMATE_SCHEDULE_SLOT_IN_RANGE: Final = range(1, 14)
+
+# Raw key of the weekdays after the two digits of the group: 01_WP_WEEKDAY
+_WEEKDAY_KEY_SUFFIX: Final = f"_WP_{ScheduleField.WEEKDAY.value}"
 """Range for all 13 schedule slots per weekday (1-13 inclusive)."""
 
 
@@ -574,7 +577,7 @@ class WeekProfile[SCHEDULE_DICT_T](ABC, WeekProfileProtocol[SCHEDULE_DICT_T]):
             raise ValidationException(
                 i18n.tr(
                     key="exception.model.week_profile.schedule.unsupported",
-                    address=self._device.name,
+                    name=self._device.name,
                 )
             )
         return sca
@@ -603,10 +606,19 @@ class DefaultWeekProfile(WeekProfile[SimpleSchedule]):
 
     """
 
+    __slots__ = (
+        "_is_loaded",
+        "_unreadable_groups",
+    )
+
     def __init__(self, *, data_point: CustomDataPointProtocol) -> None:
         """Initialize the default week profile with empty SimpleSchedule."""
         super().__init__(data_point=data_point)
         self._schedule_cache: SimpleSchedule = SimpleSchedule(entries={})
+        # An empty cache says nothing about the CCU until the first successful read
+        self._is_loaded: bool = False
+        # Active groups on the CCU that have no representation as SimpleScheduleEntry
+        self._unreadable_groups: frozenset[int] = frozenset()
 
     @staticmethod
     def _convert_schedule_entries(*, values: RAW_SCHEDULE_DICT) -> RAW_SCHEDULE_DICT:
@@ -798,10 +810,14 @@ class DefaultWeekProfile(WeekProfile[SimpleSchedule]):
             raise ValidationException(
                 i18n.tr(
                     key="exception.model.week_profile.schedule.unsupported",
-                    address=self._device.name,
+                    name=self._device.name,
                 )
             )
-        await self.reload_and_cache_schedule(force=force_load)
+        try:
+            await self._load_schedule()
+        except ValidationException:
+            if force_load or not self._is_loaded:
+                raise
         return self._schedule_cache
 
     async def reload_and_cache_schedule(self, *, force: bool = False) -> None:
@@ -810,18 +826,9 @@ class DefaultWeekProfile(WeekProfile[SimpleSchedule]):
             return
 
         try:
-            new_raw_schedule = await self._get_raw_schedule()
-        except ValidationException:
-            return
-
-        old_schedule = self._schedule_cache
-        new_schedule = self.convert_raw_to_dict_schedule(raw_schedule=new_raw_schedule, domain=self.category)
-        self._schedule_cache = new_schedule
-
-        if old_schedule != new_schedule:
-            if self._week_profile_data_point is not None:
-                self._week_profile_data_point.fire_schedule_updated()
-            self._data_point.publish_data_point_updated_event()
+            await self._load_schedule()
+        except ValidationException as ex:
+            _LOGGER.debug("RELOAD_AND_CACHE_SCHEDULE: Failed for %s: %s", self._device.name, ex)
 
     @inspector
     async def set_schedule(self, *, schedule_data: SimpleSchedule) -> None:
@@ -833,8 +840,13 @@ class DefaultWeekProfile(WeekProfile[SimpleSchedule]):
 
         Raises:
             ValidationError: If schedule_data violates domain-specific constraints
+            ValidationException: If the schedule was never read and cannot be read now, or holds
+                entries the caller could not know
 
         Note:
+            The schedule replaces the one on the CCU: groups that are not in it are cleared,
+            except the active ones that could not be converted.
+
             The cache is NOT updated optimistically. The cache will be refreshed
             from CCU when CONFIG_PENDING = False is received, ensuring consistency
             between cache and CCU state.
@@ -855,6 +867,16 @@ class DefaultWeekProfile(WeekProfile[SimpleSchedule]):
             context={SCHEDULE_DOMAIN_CONTEXT_KEY: self._data_point.category},
         )
 
+        if not self._is_loaded:
+            await self._load_schedule()
+            if set(self._schedule_cache.entries) - set(schedule_data.entries):
+                raise ValidationException(
+                    i18n.tr(
+                        key="exception.model.week_profile.schedule.read_late",
+                        name=self._device.name,
+                    )
+                )
+
         # Filter raw schedule to only the fields this device actually advertises.
         # Why: devices like HmIP-DLD omit several WP_* parameters (CONDITION, ASTRO_*,
         # LEVEL_2, RAMP_TIME_*) from their MASTER paramset description. Sending them
@@ -866,6 +888,8 @@ class DefaultWeekProfile(WeekProfile[SimpleSchedule]):
         raw_schedule = _filter_raw_schedule_by_supported_fields(
             raw_schedule=raw_schedule, supported_fields=self.supported_schedule_fields
         )
+        kept_groups = self._unreadable_groups - set(schedule_data.entries)
+        raw_schedule = {key: value for key, value in raw_schedule.items() if int(key[:2]) not in kept_groups}
 
         # Write to device - cache will be updated via CONFIG_PENDING event
         await self._client.put_paramset(
@@ -877,8 +901,8 @@ class DefaultWeekProfile(WeekProfile[SimpleSchedule]):
 
     async def _get_raw_schedule(self) -> RAW_SCHEDULE_DICT:
         """Return the raw schedule dictionary filtered to WP entries."""
+        sca = self._validate_and_get_schedule_channel_address()
         try:
-            sca = self._validate_and_get_schedule_channel_address()
             raw_data = await self._client.get_paramset(
                 channel_address=sca,
                 paramset_key=ParamsetKey.MASTER,
@@ -887,7 +911,7 @@ class DefaultWeekProfile(WeekProfile[SimpleSchedule]):
         except ClientException as cex:
             raise ValidationException(
                 i18n.tr(
-                    key="exception.model.week_profile.schedule.unsupported",
+                    key="exception.model.week_profile.schedule.not_readable",
                     name=self._device.name,
                 )
             ) from cex
@@ -900,6 +924,39 @@ class DefaultWeekProfile(WeekProfile[SimpleSchedule]):
                 )
             )
         return schedule
+
+    async def _load_schedule(self) -> None:
+        """
+        Read the schedule from the CCU, cache it and publish a change.
+
+        Raises:
+            ValidationException: If the schedule cannot be read
+
+        """
+        raw_schedule = await self._get_raw_schedule()
+        new_schedule = self.convert_raw_to_dict_schedule(raw_schedule=raw_schedule, domain=self.category)
+
+        active_groups = {
+            int(key[:2]) for key, value in raw_schedule.items() if key[2:] == _WEEKDAY_KEY_SUFFIX and int(value)
+        }
+        unreadable_groups = frozenset(active_groups - set(new_schedule.entries))
+        if unreadable_groups - self._unreadable_groups:
+            _LOGGER.warning(
+                i18n.tr(
+                    key="log.model.week_profile.unreadable_entries",
+                    name=self._device.name,
+                    entries=", ".join(str(group_no) for group_no in sorted(unreadable_groups)),
+                )
+            )
+        self._unreadable_groups = unreadable_groups
+        self._is_loaded = True
+
+        old_schedule = self._schedule_cache
+        self._schedule_cache = new_schedule
+        if old_schedule != new_schedule:
+            if self._week_profile_data_point is not None:
+                self._week_profile_data_point.fire_schedule_updated()
+            self._data_point.publish_data_point_updated_event()
 
 
 class ClimateWeekProfile(WeekProfile[ClimateSchedule]):
@@ -1113,7 +1170,7 @@ class ClimateWeekProfile(WeekProfile[ClimateSchedule]):
                 )
             )
         if force_load or not self._schedule_cache:
-            await self.reload_and_cache_schedule()
+            await self._load_schedule()
         # _schedule_cache is now ClimateSchedule (Pydantic), return profile or empty
         result = self._schedule_cache.get(profile)
         return result if result is not None else ClimateProfileSchedule({})
@@ -1129,7 +1186,7 @@ class ClimateWeekProfile(WeekProfile[ClimateSchedule]):
                 )
             )
         if force_load or not self._schedule_cache:
-            await self.reload_and_cache_schedule()
+            await self._load_schedule()
         return self._schedule_cache
 
     @inspector
@@ -1145,7 +1202,7 @@ class ClimateWeekProfile(WeekProfile[ClimateSchedule]):
                 )
             )
         if force_load or not self._schedule_cache:
-            await self.reload_and_cache_schedule()
+            await self._load_schedule()
         # _schedule_cache is now ClimateSchedule (Pydantic), return weekday or empty
         if (profile_data := self._schedule_cache.get(profile)) is None:
             return ClimateWeekdaySchedule(base_temperature=20.0, periods=[])
@@ -1158,27 +1215,12 @@ class ClimateWeekProfile(WeekProfile[ClimateSchedule]):
             return
 
         try:
-            new_schedule = await self._get_schedule_profile()
+            await self._load_schedule()
         except ValidationException:
             _LOGGER.debug(
                 "RELOAD_AND_CACHE_SCHEDULE: Failed to reload schedules for %s",
                 self._device.name,
             )
-            return
-
-        # Compare old and new schedules
-        old_schedule = self._schedule_cache
-        # Update cache with new schedules
-        self._schedule_cache = new_schedule
-        if old_schedule != new_schedule:
-            _LOGGER.debug(
-                "RELOAD_AND_CACHE_SCHEDULE: Schedule changed for %s, publishing events",
-                self._device.name,
-            )
-            if self._week_profile_data_point is not None:
-                self._week_profile_data_point.fire_schedule_updated()
-            # Publish data point updated event to trigger handlers
-            self._data_point.publish_data_point_updated_event()
 
     @inspector
     async def set_profile(
@@ -1275,8 +1317,8 @@ class ClimateWeekProfile(WeekProfile[ClimateSchedule]):
 
     async def _get_raw_schedule(self) -> RAW_SCHEDULE_DICT:
         """Return the raw schedule."""
+        sca = self._validate_and_get_schedule_channel_address()
         try:
-            sca = self._validate_and_get_schedule_channel_address()
             raw_data = await self._client.get_paramset(
                 channel_address=sca,
                 paramset_key=ParamsetKey.MASTER,
@@ -1286,7 +1328,7 @@ class ClimateWeekProfile(WeekProfile[ClimateSchedule]):
         except ClientException as cex:
             raise ValidationException(
                 i18n.tr(
-                    key="exception.model.week_profile.schedule.unsupported",
+                    key="exception.model.week_profile.schedule.not_readable",
                     name=self._device.name,
                 )
             ) from cex
@@ -1298,6 +1340,28 @@ class ClimateWeekProfile(WeekProfile[ClimateSchedule]):
         raw_schedule = await self._get_raw_schedule()
         # Convert directly to Pydantic (optimized path)
         return self._convert_raw_to_pydantic(raw_schedule=raw_schedule)
+
+    async def _load_schedule(self) -> None:
+        """
+        Read the schedule from the CCU, cache it and publish a change.
+
+        Raises:
+            ValidationException: If the schedule cannot be read
+
+        """
+        new_schedule = await self._get_schedule_profile()
+        old_schedule = self._schedule_cache
+        # Update cache with new schedules
+        self._schedule_cache = new_schedule
+        if old_schedule != new_schedule:
+            _LOGGER.debug(
+                "RELOAD_AND_CACHE_SCHEDULE: Schedule changed for %s, publishing events",
+                self._device.name,
+            )
+            if self._week_profile_data_point is not None:
+                self._week_profile_data_point.fire_schedule_updated()
+            # Publish data point updated event to trigger handlers
+            self._data_point.publish_data_point_updated_event()
 
     def _require_temp_bounds(self) -> tuple[float, float]:
         """

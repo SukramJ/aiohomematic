@@ -195,9 +195,25 @@ class TestWrite:
             saved.append(self.key.split("_")[-1])
             await save(self, data=data)
 
+        await coordinator.load_persistent_caches()
         with patch.object(Storage, "save", record_save):
             await coordinator.save_all(save_device_descriptions=True, save_paramset_descriptions=True)
             assert saved == ["paramsets", "devices"]
+
+    async def test_stop_before_load_keeps_the_files(self, tmp_path: Path) -> None:
+        """A central that is stopped before it has loaded its files does not empty them."""
+        coordinator = _cache_coordinator(tmp_path=tmp_path)
+        await coordinator.load_persistent_caches()
+        await coordinator.save_all(save_device_descriptions=True, save_paramset_descriptions=True)
+        files = {path: path.read_bytes() for path in tmp_path.rglob("*.json")}
+        assert len(files) == 2
+        for path in files:
+            path.write_bytes(files[path] + b" ")
+
+        await _cache_coordinator(tmp_path=tmp_path).save_all(
+            save_device_descriptions=True, save_paramset_descriptions=True
+        )
+        assert {path: path.read_bytes() for path in files} == {path: files[path] + b" " for path in files}
 
 
 class TestIncidentHistory:

@@ -329,7 +329,10 @@ MAX_BACKUP_SIZE: Final = 1024 * 1024 * 1024
 # Total time of an XML-RPC call as a multiple of the timeout of a single socket operation.
 XML_RPC_TOTAL_TIMEOUT_FACTOR: Final = 3
 # Time stop() waits for the calls that are still running.
-XML_RPC_STOP_TIMEOUT: Final = 2 if _TEST_SPEEDUP else 10
+XML_RPC_STOP_TIMEOUT: Final = 2 if _TEST_SPEEDUP else 5
+# Limits of the steps of a stop in seconds. Home Assistant gives all integrations together 100 s.
+STOP_SIGN_OFF_TIMEOUT: Final = 2 if _TEST_SPEEDUP else 10  # de-init of all interfaces
+STOP_STEP_TIMEOUT: Final = 2 if _TEST_SPEEDUP else 5  # every other step that waits for something
 # Length of a text of the backend or a user in a log line, an exception or an incident.
 MAX_LOG_TEXT_LENGTH: Final = 500
 VALUE_CHANGE_POLL_TIMEOUT_MARGIN: Final = 10.0  # s on top of maxWait for the HTTP timeout

@@ -97,6 +97,7 @@ class CacheCoordinator(SessionRecorderProviderProtocol, CacheProviderForMetricsP
         "_incident_store",
         "_parameter_visibility_registry",
         "_paramset_descriptions_registry",
+        "_persistent_caches_loaded",
         "_session_recorder",
         "_unsubscribers",
     )
@@ -179,6 +180,8 @@ class CacheCoordinator(SessionRecorderProviderProtocol, CacheProviderForMetricsP
         self._parameter_visibility_registry: Final = ParameterVisibilityRegistry(
             config_provider=config_provider,
         )
+        # Result of loading the persistent caches, None before that
+        self._persistent_caches_loaded: bool | None = None
         self._incident_store: Final = IncidentStore(
             storage=incident_storage,
             config_provider=config_provider,
@@ -270,6 +273,7 @@ class CacheCoordinator(SessionRecorderProviderProtocol, CacheProviderForMetricsP
         self._device_details_cache.clear()
         self._data_cache.clear()
         self._parameter_visibility_registry.clear_memoization_caches()
+        self._persistent_caches_loaded = None
 
         # Emit cache invalidation event (sync publish)
         self._event_bus_provider.event_bus.publish_sync(
@@ -284,44 +288,20 @@ class CacheCoordinator(SessionRecorderProviderProtocol, CacheProviderForMetricsP
 
     async def load_all(self) -> bool:
         """
-        Load all persistent caches from disk.
-
-        If either device or paramset cache has a version mismatch, both caches
-        are cleared to ensure consistency. This guarantees that both caches
-        are always rebuilt together when any schema version changes.
+        Load the persistent caches from disk, and names, rooms, functions and values from the backend.
 
         Returns
         -------
             True if loading succeeded and data is available,
-            False if caches need to be rebuilt (load failure or version mismatch)
+            False if the persistent caches need to be rebuilt
 
         """
         _LOGGER.debug("LOAD_ALL: Loading caches for %s", self._central_info.name)
-
-        device_result = await self._device_descriptions_registry.load()
-        paramset_result = await self._paramset_descriptions_registry.load()
-
-        # Check for load failures
-        if DataOperationResult.LOAD_FAIL in (device_result, paramset_result):
-            _LOGGER.warning(  # i18n-log: ignore
-                "LOAD_ALL failed: Unable to load caches for %s. Clearing files",
-                self._central_info.name,
-            )
-            await self.clear_all()
-            return False
-
-        # Check for version mismatch (older or newer) - clear BOTH caches if either has one
-        if DataOperationResult.VERSION_MISMATCH in (device_result, paramset_result):
-            _LOGGER.info(  # i18n-log: ignore
-                "LOAD_ALL: Schema version mismatch detected for %s. Clearing both caches for rebuild",
-                self._central_info.name,
-            )
-            await self.clear_all()
-            return False  # Signal that caches need to be rebuilt from CCU
-
+        is_loaded = await self.load_persistent_caches()
+        # They come from the backend, so they are also needed when the files are of no use
         await self._device_details_cache.load()
         await self._data_cache.load()
-        return True
+        return is_loaded
 
     async def load_data_cache(self, *, interface: Interface | None = None) -> None:
         """
@@ -333,6 +313,24 @@ class CacheCoordinator(SessionRecorderProviderProtocol, CacheProviderForMetricsP
 
         """
         await self._data_cache.load(interface=interface)
+
+    async def load_persistent_caches(self) -> bool:
+        """
+        Load the persistent caches from disk, once per start. This needs no connection.
+
+        If either device or paramset cache has a version mismatch, both caches
+        are cleared to ensure consistency. This guarantees that both caches
+        are always rebuilt together when any schema version changes.
+
+        Returns
+        -------
+            True if loading succeeded and data is available,
+            False if caches need to be rebuilt (load failure or version mismatch)
+
+        """
+        if self._persistent_caches_loaded is None:
+            self._persistent_caches_loaded = await self._load_persistent_caches()
+        return self._persistent_caches_loaded
 
     def remove_device_descriptions(self, *, interface_id: str, device_address: str) -> None:
         """Remove the descriptions of a device and its channels, no matter if the device was built."""
@@ -449,6 +447,31 @@ class CacheCoordinator(SessionRecorderProviderProtocol, CacheProviderForMetricsP
         for unsub in self._unsubscribers:
             unsub()
         self._unsubscribers.clear()
+
+    async def _load_persistent_caches(self) -> bool:
+        """Load both caches and clear both if one of them cannot be used."""
+        device_result = await self._device_descriptions_registry.load()
+        paramset_result = await self._paramset_descriptions_registry.load()
+
+        # Check for load failures
+        if DataOperationResult.LOAD_FAIL in (device_result, paramset_result):
+            _LOGGER.warning(  # i18n-log: ignore
+                "LOAD_ALL failed: Unable to load caches for %s. Clearing files",
+                self._central_info.name,
+            )
+            await self.clear_all()
+            return False
+
+        # Check for version mismatch (older or newer) - clear BOTH caches if either has one
+        if DataOperationResult.VERSION_MISMATCH in (device_result, paramset_result):
+            _LOGGER.info(  # i18n-log: ignore
+                "LOAD_ALL: Schema version mismatch detected for %s. Clearing both caches for rebuild",
+                self._central_info.name,
+            )
+            await self.clear_all()
+            return False  # Signal that caches need to be rebuilt from CCU
+
+        return True
 
     async def _on_data_fetch_completed(self, *, event: DataFetchCompletedEvent) -> None:
         """

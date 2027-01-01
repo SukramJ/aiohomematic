@@ -117,10 +117,21 @@ class Looper(TaskSchedulerProtocol):
                     _LOGGER.debug("Waiting for task: %s", task)
 
     def cancel_tasks(self) -> None:
-        """Cancel running tasks."""
+        """Cancel running tasks, except the one that calls."""
+        current_task = asyncio.current_task()
         for task in self._tasks.copy():
-            if not task.cancelled():
+            if task is not current_task and not task.cancelled():
                 task.cancel()
+
+    async def cancel_tasks_and_wait(self, *, wait_time: float) -> None:
+        """Cancel running tasks and wait until they have ended, so that none goes on after the caller."""
+        self.cancel_tasks()
+        current_task = asyncio.current_task()
+        if not (tasks := {task for task in self._tasks if task is not current_task}):
+            return
+        _, pending = await asyncio.wait(tasks, timeout=wait_time)
+        for task in pending:
+            _LOGGER.warning("Shutdown timeout reached; task still pending: %s", task)  # i18n-log: ignore
 
     def create_task(self, *, target: CoroutineAny | AsyncTaskFactoryAny, name: str) -> None:
         """
@@ -178,9 +189,9 @@ class Looper(TaskSchedulerProtocol):
         pending_set: set[asyncio.Future[Any]] = set(pending)
         while pending_set:
             if deadline is None:
-                timeout = BLOCK_LOG_TIMEOUT
+                timeout: float = BLOCK_LOG_TIMEOUT
             else:
-                remaining = int(max(0.0, deadline - monotonic()))
+                remaining = max(0.0, deadline - monotonic())
                 if (timeout := min(BLOCK_LOG_TIMEOUT, remaining)) == 0.0:
                     # Deadline reached; return current pending to caller for warning log
                     return pending_set

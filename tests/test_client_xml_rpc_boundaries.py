@@ -18,7 +18,13 @@ import pytest
 from aiohomematic import central as hmcu
 from aiohomematic.client import CircuitState, circuit_breaker, rpc_proxy
 from aiohomematic.client.rpc_proxy import AioXmlRpcProxy
-from aiohomematic.exceptions import AuthFailure, CircuitBreakerOpenException, ClientException, NoConnectionException
+from aiohomematic.exceptions import (
+    AuthFailure,
+    BaseHomematicException,
+    CircuitBreakerOpenException,
+    ClientException,
+    NoConnectionException,
+)
 
 
 def _proxy(
@@ -181,6 +187,31 @@ class TestQueue:
             started = time.monotonic()
             await proxy.stop()
             assert time.monotonic() - started < 3
+
+    @pytest.mark.asyncio
+    async def test_stop_ends_a_hanging_call(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """stop() closes the connection: the worker thread ends, and the call is not sent again."""
+        monkeypatch.setattr(rpc_proxy, "XML_RPC_STOP_TIMEOUT", 0.2)
+        closed_after: list[float] = []
+
+        def handler(conn: socket.socket) -> None:
+            _read_request(conn)
+            started = time.monotonic()
+            conn.settimeout(5)
+            with contextlib.suppress(OSError):
+                conn.recv(1)
+            closed_after.append(time.monotonic() - started)
+
+        with _raw_server(handler) as port:
+            proxy = _proxy(port, timeout=6)
+            call = asyncio.create_task(proxy.getVersion())
+            await asyncio.sleep(0.1)
+            await proxy.stop()
+            with pytest.raises(BaseHomematicException):
+                await asyncio.wait_for(call, timeout=2)
+            await asyncio.sleep(0.2)
+        assert len(closed_after) == 1
+        assert closed_after[0] < 2
 
 
 class TestErrors:

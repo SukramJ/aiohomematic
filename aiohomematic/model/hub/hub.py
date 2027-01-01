@@ -141,6 +141,7 @@ class Hub(HubProtocol):
         "_hub_data_point_manager",
         "_inbox_dp",
         "_install_mode_dps",
+        "_is_connectivity_subscribed",
         "_metrics_dps",
         "_metrics_provider",
         "_parameter_visibility_provider",
@@ -207,6 +208,7 @@ class Hub(HubProtocol):
         self._metrics_dps: MetricsDpType | None = None
         self._connectivity_dps: dict[str, ConnectivityDpType] = {}
         self._unsubscribers: list[Callable[[], None]] = []
+        self._is_connectivity_subscribed: bool = False
         self._sysvar_scan_generation: int = 0
         # monotonic time of the last pushed value per sysvar id, so a slower scan does not overwrite it
         self._sysvar_value_change_applied_at: Final[dict[str, float]] = {}
@@ -239,14 +241,13 @@ class Hub(HubProtocol):
 
     def create_connectivity_dps(self) -> Mapping[str, ConnectivityDpType]:
         """
-        Create connectivity binary sensors for all interfaces.
+        Create connectivity binary sensors for all interfaces that have none yet.
 
         Returns a dict of ConnectivityDpType by interface_id.
         """
-        if self._connectivity_dps:
-            return self._connectivity_dps
-
         for client in self._client_provider.clients:
+            if client.interface_id in self._connectivity_dps:
+                continue
             connectivity_dp = ConnectivityDpType(
                 interface_id=client.interface_id,
                 interface=client.interface,
@@ -273,16 +274,15 @@ class Hub(HubProtocol):
 
     def create_install_mode_dps(self) -> Mapping[Interface, InstallModeDpType]:
         """
-        Create install mode data points for all supported interfaces.
+        Create install mode data points for all supported interfaces that have none yet.
 
         Returns a dict of InstallModeDpType by Interface.
         """
-        if self._install_mode_dps:
-            return self._install_mode_dps
-
         # Check which interfaces support install mode
         for interface in (Interface.BIDCOS_RF, Interface.HMIP_RF):
-            if self._create_install_mode_dp_for_interface(interface=interface):
+            if interface not in self._install_mode_dps and self._create_install_mode_dp_for_interface(
+                interface=interface
+            ):
                 _LOGGER.debug(
                     "CREATE_INSTALL_MODE_DPS: Created install mode data points for %s",
                     interface,
@@ -496,12 +496,15 @@ class Hub(HubProtocol):
             return {}
 
         # Subscribe to client state changes for reactive updates
-        unsub = self._event_bus_provider.event_bus.subscribe(
-            event_type=ClientStateChangedEvent,
-            event_key=None,  # Subscribe to all interfaces
-            handler=self._on_client_state_changed,
-        )
-        self._unsubscribers.append(unsub)
+        if not self._is_connectivity_subscribed:
+            self._is_connectivity_subscribed = True
+            self._unsubscribers.append(
+                self._event_bus_provider.event_bus.subscribe(
+                    event_type=ClientStateChangedEvent,
+                    event_key=None,  # Subscribe to all interfaces
+                    handler=self._on_client_state_changed,
+                )
+            )
 
         # Fetch initial values
         self.fetch_connectivity_data(scheduled=False)

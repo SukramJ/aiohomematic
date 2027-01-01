@@ -116,6 +116,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         "_paramset_description_coalescer",
         "_ping_pong_tracker",
         "_reconnect_attempts",
+        "_registered_url",
         "_state_machine",
         "_unsubscribe_state_change",
         "_unsubscribe_system_status",
@@ -154,6 +155,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
             handler=self._on_client_state_changed_event,
         )
         self._callback_url_released: bool = False
+        self._registered_url: str | None = None
         self._connection_error_count: int = 0
         self._is_callback_alive: bool = True
         self._reconnect_attempts: int = 0
@@ -344,14 +346,16 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
     async def deinit_proxy(self) -> ProxyInitState:
         """De-initialize the proxy."""
         if not self._backend.capabilities.rpc_callback:
-            self._state_machine.transition_to(target=ClientState.DISCONNECTED, reason="no callback support")
+            if self._state_machine.can_transition_to(target=ClientState.DISCONNECTED):
+                self._state_machine.transition_to(target=ClientState.DISCONNECTED, reason="no callback support")
             return ProxyInitState.DE_INIT_SUCCESS
 
         if self.modified_at == INIT_DATETIME:
             return ProxyInitState.DE_INIT_SKIPPED
 
         try:
-            init_url = self._get_init_url()
+            # The own address may have changed since the registration
+            init_url = self._registered_url or self._get_init_url()
             _LOGGER.debug("PROXY_DE_INIT: init('%s')", init_url)
             await self._backend.deinit_proxy(init_url=init_url)
             self._state_machine.transition_to(target=ClientState.DISCONNECTED, reason="proxy de-initialized")
@@ -816,6 +820,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
             init_url = self._get_init_url()
             _LOGGER.debug("PROXY_INIT: init('%s', '%s')", init_url, self.interface_id)
             await self._backend.init_proxy(init_url=init_url, interface_id=self._callback_id)
+            self._registered_url = init_url
             init_success = True
         except BaseHomematicException as bhexc:
             # Check if we received a callback during init (modified_at was updated)
@@ -1440,14 +1445,18 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         return dpk_values
 
     async def stop(self) -> None:
-        """Stop depending services."""
+        """Stop depending services. Valid in every state, and a second time."""
         self._command_retry_handler.cancel_retries_for_interface()
         await self._command_throttle.stop_and_wait()
         self._unsubscribe_state_change()
         self._unsubscribe_system_status()
-        self._state_machine.transition_to(target=ClientState.STOPPING, reason="stop() called")
-        await self._backend.stop()
-        self._state_machine.transition_to(target=ClientState.STOPPED, reason="services stopped")
+        if self._state_machine.can_transition_to(target=ClientState.STOPPING):
+            self._state_machine.transition_to(target=ClientState.STOPPING, reason="stop() called")
+        try:
+            await self._backend.stop()
+        finally:
+            if self._state_machine.can_transition_to(target=ClientState.STOPPED):
+                self._state_machine.transition_to(target=ClientState.STOPPED, reason="services stopped")
 
     async def suppress_service_message(
         self,

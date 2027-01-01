@@ -205,12 +205,12 @@ def find_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-async def get_ip_addr(*, host: str, port: int) -> str | None:
-    """Get local_ip from socket using async DNS resolution."""
+async def get_ip_addr(*, host: str, port: int) -> str:
+    """Return the own address used towards the host. Raise AioHomematicException if there is none."""
     loop = asyncio.get_running_loop()
     try:
         # Async DNS resolution instead of blocking socket.gethostbyname()
-        await loop.getaddrinfo(host, port, family=socket.AF_INET)
+        address = (await loop.getaddrinfo(host, port, family=socket.AF_INET))[0][4]
     except Exception as exc:
         raise AioHomematicException(
             i18n.tr(
@@ -220,12 +220,22 @@ async def get_ip_addr(*, host: str, port: int) -> str | None:
                 reason=extract_exc_args(exc=exc),
             )
         ) from exc
-    # UDP socket operations are non-blocking (just sets destination)
-    tmp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    tmp_socket.settimeout(TIMEOUT)
-    tmp_socket.connect((host, port))
-    local_ip = str(tmp_socket.getsockname()[0])
-    tmp_socket.close()
+    # UDP socket operations are non-blocking (just sets destination). The resolved address is used,
+    # because a name would be resolved a second time, and that blocks.
+    try:
+        with contextlib.closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as tmp_socket:
+            tmp_socket.settimeout(TIMEOUT)
+            tmp_socket.connect(address)
+            local_ip = str(tmp_socket.getsockname()[0])
+    except OSError as oserr:
+        raise AioHomematicException(
+            i18n.tr(
+                key="exception.support.get_local_ip.resolve_failed",
+                host=host,
+                port=port,
+                reason=extract_exc_args(exc=oserr),
+            )
+        ) from oserr
     _LOGGER.debug("GET_LOCAL_IP: Got local ip: %s", local_ip)
     return local_ip
 

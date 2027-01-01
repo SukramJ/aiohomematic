@@ -40,6 +40,13 @@ from aiohomematic.exceptions import AioHomematicException
 _MODULE = "aiohomematic.central.coordinators.connection_recovery"
 
 
+def _coordinator_provider() -> MagicMock:
+    """Return a coordinator provider whose client coordinator has nothing left to do for the start."""
+    coordinator_provider = MagicMock()
+    coordinator_provider.client_coordinator.finish_start = AsyncMock(return_value=True)
+    return coordinator_provider
+
+
 class TestInterfaceRecoveryState:
     """Tests for InterfaceRecoveryState dataclass."""
 
@@ -268,7 +275,7 @@ class TestConnectionRecoveryCoordinatorInit:
         config_provider.config.tls = False
 
         client_provider = MagicMock()
-        coordinator_provider = MagicMock()
+        coordinator_provider = _coordinator_provider()
         device_data_refresher = MagicMock()
 
         return ConnectionRecoveryCoordinator(
@@ -525,7 +532,7 @@ class TestConnectionRecoveryCoordinatorEventHandlers:
         client_provider = MagicMock()
         client_provider.get_client.return_value = mock_client
 
-        coordinator_provider = MagicMock()
+        coordinator_provider = _coordinator_provider()
 
         device_data_refresher = MagicMock()
         device_data_refresher.load_and_refresh_data_point_data = AsyncMock()
@@ -845,7 +852,7 @@ class TestConnectionRecoveryCoordinatorStages:
         client_provider = MagicMock()
         client_provider.get_client.return_value = mock_client
 
-        coordinator_provider = MagicMock()
+        coordinator_provider = _coordinator_provider()
 
         device_data_refresher = MagicMock()
         device_data_refresher.load_and_refresh_data_point_data = AsyncMock()
@@ -926,7 +933,7 @@ class TestConnectionRecoveryCoordinatorStateTransitions:
             central_info=MagicMock(name="test"),
             config_provider=MagicMock(),
             client_provider=MagicMock(),
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=MagicMock(),
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -975,7 +982,7 @@ class TestConnectionRecoveryCoordinatorStateTransitions:
             central_info=central_info,
             config_provider=config_provider,
             client_provider=client_provider,
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=MagicMock(),
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -1131,7 +1138,7 @@ class TestConnectionRecoveryCoordinatorEvents:
             central_info=central_info,
             config_provider=config_provider,
             client_provider=client_provider,
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=MagicMock(),
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -1182,6 +1189,7 @@ class TestConnectionRecoveryCoordinatorHeartbeat:
     async def test_on_central_state_changed_starts_heartbeat_on_bare_trigger(self) -> None:
         """Test heartbeat starts when central fails with bare trigger string."""
         coordinator = self._create_coordinator()
+        coordinator._config_provider.config.enabled_interface_configs = [MagicMock(interface_id="test")]
 
         event = CentralStateChangedEvent(
             timestamp=datetime.now(),
@@ -1201,6 +1209,7 @@ class TestConnectionRecoveryCoordinatorHeartbeat:
     async def test_on_central_state_changed_starts_heartbeat_on_startup_failure(self) -> None:
         """Test heartbeat starts when central fails during startup with context in trigger."""
         coordinator = self._create_coordinator()
+        coordinator._config_provider.config.enabled_interface_configs = [MagicMock(interface_id="test")]
 
         # Simulate the actual trigger format from central_unit.py:
         # reason=f"no clients connected ({trigger})" where trigger="start() completed"
@@ -1297,7 +1306,7 @@ class TestConnectionRecoveryCoordinatorHeartbeat:
             central_info=central_info,
             config_provider=config_provider,
             client_provider=MagicMock(),
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=MagicMock(),
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -1361,7 +1370,7 @@ class TestConnectionRecoveryCoordinatorIncidents:
             central_info=MagicMock(name="test"),
             config_provider=MagicMock(),
             client_provider=MagicMock(),
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=MagicMock(),
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -1410,7 +1419,7 @@ class TestConnectionRecoveryCoordinatorIncidents:
             central_info=central_info,
             config_provider=config_provider,
             client_provider=client_provider,
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=MagicMock(),
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -1471,7 +1480,7 @@ class TestConnectionRecoveryCoordinatorClientPort:
             central_info=MagicMock(name="test"),
             config_provider=MagicMock(),
             client_provider=MagicMock(),
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=MagicMock(),
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -1627,7 +1636,7 @@ class TestConnectionRecoveryCoordinatorFullRecovery:
             central_info=central_info,
             config_provider=config_provider,
             client_provider=client_provider,
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=device_data_refresher,
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -1898,7 +1907,7 @@ class TestConnectionRecoveryCoordinatorRecoverAll:
             central_info=MagicMock(name="test-central"),
             config_provider=MagicMock(),
             client_provider=MagicMock(),
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=MagicMock(),
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -1920,7 +1929,7 @@ class TestConnectionRecoveryCoordinatorRecoverAll:
             central_info=MagicMock(name="test-central"),
             config_provider=MagicMock(),
             client_provider=MagicMock(),
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=MagicMock(),
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -1954,14 +1963,15 @@ class TestConnectionRecoveryStartupFailurePath:
         mock_config = MagicMock()
         mock_config.interface_id = "test"
         coordinator._config_provider.config.enabled_interface_configs = [mock_config]
-        coordinator._coordinator_provider.client_coordinator._create_client = AsyncMock(return_value=True)
+        coordinator._client_provider.has_client.return_value = False
+        start_client = coordinator._coordinator_provider.client_coordinator.start_client = AsyncMock(return_value=True)
 
         mock_new_client = MagicMock()
         mock_new_client.available = True
         mock_new_client.interface = Interface.HMIP_RF
 
         def get_client_after_creation(*, interface_id: str):
-            if coordinator._coordinator_provider.client_coordinator._create_client.called:
+            if start_client.called:
                 return mock_new_client
             raise Exception("Client not found")
 
@@ -1990,89 +2000,38 @@ class TestConnectionRecoveryStartupFailurePath:
         coordinator.stop()
 
     @pytest.mark.asyncio
-    async def test_stage_reconnect_client_creation_exception(self) -> None:
-        """Test _stage_reconnect handles exception during client creation."""
+    async def test_stage_reconnect_callback_not_ready(self) -> None:
+        """Test _stage_reconnect registers nothing as long as the callback server cannot be reached."""
         coordinator, _ = self._create_coordinator()
+        coordinator._client_provider.has_client.return_value = False
+        coordinator._callback_preparer = AsyncMock(return_value=False)
+        start_client = coordinator._coordinator_provider.client_coordinator.start_client = AsyncMock(return_value=True)
 
-        coordinator._client_provider.get_client.side_effect = Exception("Client not found")
+        assert await coordinator._stage_reconnect(interface_id="test") is False
+        start_client.assert_not_awaited()
 
-        mock_config = MagicMock()
-        mock_config.interface_id = "test"
-        coordinator._config_provider.config.enabled_interface_configs = [mock_config]
-        coordinator._coordinator_provider.client_coordinator._create_client = AsyncMock(
-            side_effect=RuntimeError("Creation failed")
-        )
-
-        result = await coordinator._stage_reconnect(interface_id="test")
-
-        assert result is False
+        coordinator._callback_preparer.return_value = True
+        assert await coordinator._stage_reconnect(interface_id="test") is True
+        start_client.assert_awaited_once_with(interface_id="test")
         coordinator.stop()
 
     @pytest.mark.asyncio
-    async def test_stage_reconnect_client_creation_no_config(self) -> None:
-        """Test _stage_reconnect returns False when no interface config found."""
+    @pytest.mark.parametrize(
+        ("start_client", "expected_result"),
+        [
+            (AsyncMock(return_value=True), True),
+            (AsyncMock(return_value=False), False),
+            (AsyncMock(side_effect=RuntimeError("Creation failed")), False),
+        ],
+    )
+    async def test_stage_reconnect_starts_missing_client(self, start_client: AsyncMock, expected_result: bool) -> None:
+        """Test _stage_reconnect completes the start of an interface without a client."""
         coordinator, _ = self._create_coordinator()
+        coordinator._client_provider.has_client.return_value = False
+        coordinator._coordinator_provider.client_coordinator.start_client = start_client
 
-        coordinator._client_provider.get_client.side_effect = Exception("Client not found")
-        coordinator._config_provider.config.enabled_interface_configs = []
-
-        result = await coordinator._stage_reconnect(interface_id="test")
-
-        assert result is False
-        coordinator.stop()
-
-    @pytest.mark.asyncio
-    async def test_stage_reconnect_client_creation_not_available(self) -> None:
-        """Test _stage_reconnect returns False when created client is not available."""
-        coordinator, _ = self._create_coordinator()
-
-        coordinator._client_provider.get_client.side_effect = Exception("Client not found")
-
-        mock_config = MagicMock()
-        mock_config.interface_id = "test"
-        coordinator._config_provider.config.enabled_interface_configs = [mock_config]
-        coordinator._coordinator_provider.client_coordinator._create_client = AsyncMock(return_value=True)
-
-        mock_new_client = MagicMock()
-        mock_new_client.available = False
-
-        def get_client_after_creation(*, interface_id: str):
-            if coordinator._coordinator_provider.client_coordinator._create_client.called:
-                return mock_new_client
-            raise Exception("Client not found")
-
-        coordinator._client_provider.get_client.side_effect = get_client_after_creation
-
-        result = await coordinator._stage_reconnect(interface_id="test")
-
-        assert result is False
-        coordinator.stop()
-
-    @pytest.mark.asyncio
-    async def test_stage_reconnect_client_creation_success(self) -> None:
-        """Test _stage_reconnect creates client successfully for startup failure."""
-        coordinator, _ = self._create_coordinator()
-
-        coordinator._client_provider.get_client.side_effect = Exception("Client not found")
-
-        mock_config = MagicMock()
-        mock_config.interface_id = "test"
-        coordinator._config_provider.config.enabled_interface_configs = [mock_config]
-        coordinator._coordinator_provider.client_coordinator._create_client = AsyncMock(return_value=True)
-
-        mock_new_client = MagicMock()
-        mock_new_client.available = True
-
-        def get_client_after_creation(*, interface_id: str):
-            if coordinator._coordinator_provider.client_coordinator._create_client.called:
-                return mock_new_client
-            raise Exception("Client not found")
-
-        coordinator._client_provider.get_client.side_effect = get_client_after_creation
-
-        result = await coordinator._stage_reconnect(interface_id="test")
-
-        assert result is True
+        assert await coordinator._stage_reconnect(interface_id="test") is expected_result
+        start_client.assert_awaited_once_with(interface_id="test")
         coordinator.stop()
 
     def _create_coordinator(self) -> tuple[ConnectionRecoveryCoordinator, EventBus]:
@@ -2094,7 +2053,7 @@ class TestConnectionRecoveryStartupFailurePath:
             central_info=MagicMock(name="test-central"),
             config_provider=config_provider,
             client_provider=MagicMock(),
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=MagicMock(),
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -2272,7 +2231,7 @@ class TestConnectionRecoveryHubDataRefresh:
             central_info=MagicMock(name="test-central"),
             config_provider=config_provider,
             client_provider=MagicMock(),
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=device_data_refresher,
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -2371,7 +2330,7 @@ class TestConnectionRecoveryHeartbeatFiltering:
             central_info=MagicMock(name="test-central"),
             config_provider=MagicMock(),
             client_provider=MagicMock(),
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=MagicMock(),
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -2473,7 +2432,7 @@ class TestConnectionRecoveryCentralStateChanged:
             central_info=MagicMock(name="test-central"),
             config_provider=MagicMock(),
             client_provider=MagicMock(),
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=MagicMock(),
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -2500,7 +2459,7 @@ class TestConnectionRecoveryIncidentDetails:
             central_info=MagicMock(name="test-central"),
             config_provider=MagicMock(),
             client_provider=client_provider,
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=MagicMock(),
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -2545,7 +2504,7 @@ class TestConnectionRecoveryIncidentDetails:
             central_info=MagicMock(name="test-central"),
             config_provider=MagicMock(),
             client_provider=client_provider,
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=MagicMock(),
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -2582,6 +2541,7 @@ class TestConnectionRecoveryTcpCheckPortFallback:
         config = MagicMock()
         config.host = "127.0.0.1"
         config.tls = False
+        config.json_port = None
         config.timeout_config.reconnect_tcp_check_timeout = 0.02
         config.enabled_interface_configs = []
 
@@ -2599,7 +2559,7 @@ class TestConnectionRecoveryTcpCheckPortFallback:
             central_info=MagicMock(name="test-central"),
             config_provider=config_provider,
             client_provider=client_provider,
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=MagicMock(),
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -2647,6 +2607,7 @@ class TestConnectionRecoveryTcpCheckPortFallback:
         config = MagicMock()
         config.host = "127.0.0.1"
         config.tls = False
+        config.json_port = None
         config.timeout_config.reconnect_tcp_check_timeout = 0.02
         config.enabled_interface_configs = [mock_interface_config]
 
@@ -2660,7 +2621,7 @@ class TestConnectionRecoveryTcpCheckPortFallback:
             central_info=MagicMock(name="test-central"),
             config_provider=config_provider,
             client_provider=client_provider,
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=MagicMock(),
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -2714,7 +2675,7 @@ class TestConnectionRecoveryTcpCheckPortFallback:
             central_info=MagicMock(name="test-central"),
             config_provider=config_provider,
             client_provider=client_provider,
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=MagicMock(),
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -2758,7 +2719,7 @@ class TestConnectionRecoveryCoordinatorConcurrencyLimit:
             central_info=central_info,
             config_provider=config_provider,
             client_provider=MagicMock(),
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=MagicMock(),
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -3413,7 +3374,7 @@ class TestConnectionRecoveryCoordinatorAdditionalCoverage:
             central_info=central_info,
             config_provider=config_provider,
             client_provider=client_provider,
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=device_data_refresher,
             event_bus=event_bus,
             task_scheduler=task_scheduler,
@@ -3727,7 +3688,7 @@ class TestConnectionRecoveryHeartbeatLifecycle:
             central_info=central_info,
             config_provider=MagicMock(),
             client_provider=MagicMock(),
-            coordinator_provider=MagicMock(),
+            coordinator_provider=_coordinator_provider(),
             device_data_refresher=MagicMock(),
             event_bus=event_bus,
             task_scheduler=task_scheduler,

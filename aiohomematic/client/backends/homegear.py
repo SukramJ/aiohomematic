@@ -10,6 +10,7 @@ Public API
 - HomegearBackend: Backend for Homegear and godevccu systems
 """
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -268,5 +269,4 @@ class HomegearBackend(BaseBackend):
 
     async def stop(self) -> None:
         """Stop the backend."""
-        await self._proxy.stop()
-        await self._proxy_read.stop()
+        await asyncio.gather(self._proxy.stop(), self._proxy_read.stop())

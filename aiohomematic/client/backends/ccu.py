@@ -513,8 +513,7 @@ class CcuBackend(BaseBackend):
 
     async def stop(self) -> None:
         """Stop the backend and release resources."""
-        await self._proxy.stop()
-        await self._proxy_read.stop()
+        await asyncio.gather(self._proxy.stop(), self._proxy_read.stop())
 
     async def suppress_service_message(
         self,

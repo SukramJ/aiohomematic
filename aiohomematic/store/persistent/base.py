@@ -70,6 +70,7 @@ class BasePersistentCache(ABC):
     __slots__ = (
         "_config_provider",
         "_content",
+        "_is_loaded",
         "_last_hash_saved",
         "_storage",
         "last_save_triggered",
@@ -92,6 +93,7 @@ class BasePersistentCache(ABC):
         self._storage: Final = storage
         self._config_provider: Final = config_provider
         self._content: dict[str, Any] = self._create_empty_content()
+        self._is_loaded: bool = False
         self._last_hash_saved: str = ""
         self.last_save_triggered: datetime = INIT_DATETIME
 
@@ -102,7 +104,8 @@ class BasePersistentCache(ABC):
         """Determine if save operation should proceed."""
         self.last_save_triggered = datetime.now()
         use_caches = self._config_provider.config.use_caches
-        has_changes = self.has_unsaved_changes
+        # A central that stops before it has loaded its caches must not empty the files
+        has_changes = self.has_unsaved_changes and (self._is_loaded or self._content != self._create_empty_content())
         _LOGGER.debug(
             "CACHE_SHOULD_SAVE: %s - use_caches=%s, has_unsaved_changes=%s, result=%s",
             self.storage_key,
@@ -152,6 +155,7 @@ class BasePersistentCache(ABC):
 
         """
         _LOGGER.debug("CACHE_LOAD: Starting load for %s", self.storage_key)
+        self._is_loaded = True
         try:
             data = await self._storage.load()
         except Exception:

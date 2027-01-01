@@ -8,7 +8,8 @@ channels, data points, events, and background jobs for a Homematic CCU.
 """
 
 import asyncio
-from collections.abc import Callable, Mapping, Set as AbstractSet
+from collections.abc import Awaitable, Callable, Mapping, Set as AbstractSet
+from functools import partial
 import logging
 from typing import Any, Final, Self
 
@@ -40,9 +41,9 @@ from aiohomematic.const import (
     CATEGORIES,
     DATA_POINT_EVENTS,
     IP_ANY_V4,
-    LOCAL_HOST,
     PORT_ANY,
     PRIMARY_CLIENT_CANDIDATE_INTERFACES,
+    STOP_STEP_TIMEOUT,
     BackupData,
     CentralState,
     ClientState,
@@ -284,6 +285,7 @@ class CentralUnit(
             hub_data_fetcher=self._hub_coordinator,
             state_machine=self._central_state_machine,
             incident_recorder=self._cache_coordinator.incident_store,
+            callback_preparer=self._prepare_callback,
         )
 
         # -- 9. Observability --
@@ -308,6 +310,7 @@ class CentralUnit(
             handler=self._on_system_status_event,
         )
         self._version: str | None = None
+        self._callback_lock: Final = asyncio.Lock()
         self._rpc_callback_ip: str = IP_ANY_V4
         self._listen_ip_addr: str = IP_ANY_V4
         self._listen_port_xml_rpc: int = PORT_ANY
@@ -356,15 +359,6 @@ class CentralUnit(
     query_facade: Final = DelegatedProperty[DeviceQueryFacade](path="_query_facade")
     state: Final = DelegatedProperty[CentralState](path="_central_state_machine.state")
     url: Final = DelegatedProperty[str](path="_url", log_context=True)
-
-    @property
-    def _has_active_threads(self) -> bool:
-        """Return if active sub threads are alive."""
-        # BackgroundScheduler is async-based, not a thread
-        # Async XML-RPC server doesn't use threads either
-        if not self._xml_rpc_server or not self._xml_rpc_server.no_central_assigned:
-            return False
-        return self._xml_rpc_server.started
 
     @property
     def feature_overview(self) -> FeatureOverview:
@@ -628,81 +622,21 @@ class CentralUnit(
                 reason="start() called",
             )
 
-        if self._config.session_recorder_start:
-            await self._cache_coordinator.recorder.deactivate(
-                delay=self._config.session_recorder_start_for_seconds,
-                auto_save=True,
-                randomize_output=self._config.session_recorder_randomize_output,
-                use_ts_in_file_name=False,
-            )
-            _LOGGER.debug("START: Starting Recorder for %s seconds", self._config.session_recorder_start_for_seconds)
-
-        _LOGGER.debug("START: Initializing Central %s", self.name)
-        if self._config.enabled_interface_configs and (
-            ip_addr := await self._identify_ip_addr(port=self._config.connection_check_port)
-        ):
-            self._rpc_callback_ip = ip_addr
-            self._listen_ip_addr = self._config.listen_ip_addr or ip_addr
-
-        # The ids for the registration must be settled before the first init() and the first callback
-        await self._cache_coordinator.callback_id_store.ensure_ready()
-
-        port_xml_rpc: int = (
-            self._config.listen_port_xml_rpc
-            or self._config.callback_port_xml_rpc
-            or self._config.default_callback_port_xml_rpc
-        )
         try:
-            if self._config.enable_xml_rpc_server:
-                async_server = await rpc.create_async_xml_rpc_server(ip_addr=self._listen_ip_addr, port=port_xml_rpc)
-                self._xml_rpc_server = async_server
-                self._listen_port_xml_rpc = async_server.listen_port
-                async_server.add_central(central=self)
-        except OSError as oserr:  # pragma: no cover - environment/OS-specific socket binding failures are not reliably reproducible in CI
-            if self._central_state_machine.can_transition_to(target=CentralState.FAILED):
-                self._central_state_machine.transition_to(
-                    target=CentralState.FAILED,
-                    reason=f"XML-RPC server failed: {extract_exc_args(exc=oserr)}",
-                    failure_reason=FailureReason.INTERNAL,
-                )
-            raise AioHomematicException(
-                i18n.tr(
-                    key="exception.central.start.failed",
-                    name=self.name,
-                    reason=extract_exc_args(exc=oserr),
-                )
-            ) from oserr
-
-        if self._config.start_direct:
-            if await self._client_coordinator.start_clients():
-                await asyncio.gather(
-                    *(
-                        self._device_coordinator.refresh_device_descriptions_and_create_missing_devices(
-                            client=client,
-                            refresh_only_existing=False,
-                        )
-                        for client in self._client_coordinator.clients
-                    )
-                )
-        else:
-            # Device creation is now done inside start_clients() before hub init
-            await self._client_coordinator.start_clients()
-            if self._config.enable_xml_rpc_server:
-                await self._start_scheduler()
-
-        # Transition central state machine based on client status
-        clients = self._client_coordinator.clients
-        _LOGGER.debug(
-            "START: Central %s is %s, clients: %s",
-            self.name,
-            self.state,
-            {c.interface_id: c.state.value for c in clients},
-        )
-        self._evaluate_central_state(trigger="start() completed", from_start=True)
-        self._health_tracker.sync_central_state()
+            await self._start()
+        except BaseException:
+            # Aborted, e.g. because Home Assistant has cancelled the setup: nothing of it may stay
+            _LOGGER.debug("START: Start of central %s aborted", self.name)
+            await self.stop()
+            raise
 
     async def stop(self) -> None:
-        """Stop processing of the central unit."""
+        """
+        Stop processing of the central unit.
+
+        The steps that need the backend have a limited time and may fail. What belongs to this
+        process is released in any case.
+        """
         _LOGGER.debug("STOP: Central %s is %s", self.name, self.state)
         if self.state == CentralState.STOPPED:
             _LOGGER.debug("STOP: Central %s is already stopped", self.name)
@@ -711,77 +645,33 @@ class CentralUnit(
         # Transition to STOPPED directly (no intermediate STOPPING state in CentralState)
         _LOGGER.debug("STOP: Stopping Central %s", self.name)
 
-        await self.save_files(save_device_descriptions=True, save_paramset_descriptions=True)
-        await self._stop_scheduler()
-        self._metrics_observer.stop()
-        self._connection_recovery_coordinator.stop()
-        await self._client_coordinator.stop_clients()
-        if self._json_rpc_client.is_activated:
-            await self._json_rpc_client.logout()
-            await self._json_rpc_client.stop()
+        try:
+            # First what is lost otherwise
+            await self._run_stop_step(
+                name="save files",
+                step=partial(self.save_files, save_device_descriptions=True, save_paramset_descriptions=True),
+            )
+            await self._run_stop_step(name="save incidents", step=self._cache_coordinator.incident_store.flush)
 
-        if self._xml_rpc_server:
-            # un-register this instance from XmlRPC-Server
-            self._xml_rpc_server.remove_central(central=self)
-            # un-register and stop XmlRPC-Server, if possible
-            if self._xml_rpc_server.no_central_assigned:
-                await self._xml_rpc_server.stop()
-            _LOGGER.debug("STOP: XmlRPC-Server stopped")
-        else:
-            _LOGGER.debug("STOP: shared XmlRPC-Server NOT stopped. There is still another central instance registered")
+            self._metrics_observer.stop()
+            self._connection_recovery_coordinator.stop()
+            # before the clients stop and the JSON-RPC session is logged out: unsubscribe needs the session
+            await self._run_stop_step(
+                name="stop system variable listener",
+                step=self._sysvar_value_change_listener.stop,
+                wait_time=STOP_STEP_TIMEOUT,
+            )
+            await self._run_stop_step(name="stop scheduler", step=self._scheduler.stop, wait_time=STOP_STEP_TIMEOUT)
+            # A recovery or a fetch that goes on would occupy the connection and change the state of the clients
+            await self.looper.cancel_tasks_and_wait(wait_time=STOP_STEP_TIMEOUT)
 
-        _LOGGER.debug("STOP: Removing instance")
-        CENTRAL_REGISTRY.unregister(name=self.name)
-
-        # Clear cache coordinator subscriptions (device removed event subscription)
-        self._cache_coordinator.stop()
-        _LOGGER.debug("STOP: Cache coordinator subscriptions cleared")
-
-        # Clear event coordinator subscriptions (status event subscriptions)
-        self._event_coordinator.clear()
-        _LOGGER.debug("STOP: Event coordinator subscriptions cleared")
-
-        # Clear external subscriptions (from Home Assistant integration)
-        # These are subscriptions made via subscribe_to_device_removed(), subscribe_to_firmware_updated(), etc.
-        # The integration is responsible for unsubscribing, but we clean up as a fallback
-        self._event_coordinator.event_bus.clear_external_subscriptions()
-        _LOGGER.debug("STOP: External subscriptions cleared")
-
-        # Unsubscribe from system status events
-        self._unsubscribe_system_status()
-        _LOGGER.debug("STOP: Central system status subscription cleared")
-
-        # Log any leaked subscriptions before clearing (only when debug logging is enabled)
-        if _LOGGER.isEnabledFor(logging.DEBUG):
-            self._event_coordinator.event_bus.log_leaked_subscriptions()
-
-        # Clear EventBus subscriptions to prevent memory leaks
-        self._event_coordinator.event_bus.clear_subscriptions()
-        _LOGGER.debug("STOP: EventBus subscriptions cleared")
-
-        # Clear all in-memory caches (device_details, data_cache, parameter_visibility)
-        self._cache_coordinator.clear_on_stop()
-        _LOGGER.debug("STOP: In-memory caches cleared")
-
-        # Clear client-level trackers (command tracker, ping-pong tracker)
-        for client in self._client_coordinator.clients:
-            client.last_value_send_tracker.clear()
-            client.ping_pong_tracker.clear()
-        _LOGGER.debug("STOP: Client caches cleared")
-
-        # cancel outstanding tasks to speed up teardown
-        self.looper.cancel_tasks()
-        # wait until tasks are finished (with wait_time safeguard)
-        await self.looper.block_till_done(wait_time=5.0)
-
-        # Wait briefly for any auxiliary threads to finish without blocking forever
-        max_wait_seconds = 5.0
-        interval = 0.05
-        waited = 0.0
-        while self._has_active_threads and waited < max_wait_seconds:
-            await asyncio.sleep(interval)
-            waited += interval
-        _LOGGER.debug("STOP: Central %s is %s", self.name, self.state)
+            await self._run_stop_step(name="stop clients", step=self._client_coordinator.stop_clients)
+            if self._json_rpc_client.is_activated:
+                await self._run_stop_step(
+                    name="log out", step=self._json_rpc_client.logout, wait_time=STOP_STEP_TIMEOUT
+                )
+        finally:
+            await self._release_resources()
 
         # Transition central state machine to STOPPED
         if self._central_state_machine.can_transition_to(target=CentralState.STOPPED):
@@ -796,25 +686,31 @@ class CentralUnit(
             raise NoClientsException(i18n.tr(key="exception.central.validate_config.no_clients"))
 
         system_information = SystemInformation()
-        for interface_config in self._config.enabled_interface_configs:
-            try:
-                client = await hmcl.create_client(client_deps=self, interface_config=interface_config)
-            except BaseHomematicException as bhexc:
-                _LOGGER.error(
-                    i18n.tr(
-                        key="log.central.validate_config_and_get_system_information.client_failed",
-                        interface=str(interface_config.interface),
-                        reason=extract_exc_args(exc=bhexc),
+        clients: list[ClientProtocol] = []
+        try:
+            for interface_config in self._config.enabled_interface_configs:
+                try:
+                    client = await hmcl.create_client(client_deps=self, interface_config=interface_config)
+                except BaseHomematicException as bhexc:
+                    _LOGGER.error(
+                        i18n.tr(
+                            key="log.central.validate_config_and_get_system_information.client_failed",
+                            interface=str(interface_config.interface),
+                            reason=extract_exc_args(exc=bhexc),
+                        )
                     )
-                )
-                raise
-            if client.interface in PRIMARY_CLIENT_CANDIDATE_INTERFACES and not system_information.serial:
-                system_information = client.system_information
+                    raise
+                clients.append(client)
+                if client.interface in PRIMARY_CLIENT_CANDIDATE_INTERFACES and not system_information.serial:
+                    system_information = client.system_information
+        finally:
+            # They were only created to ask, and the central does not know them
+            await asyncio.gather(*(client.stop() for client in clients), return_exceptions=True)
         return system_information
 
     def _build_degraded_interfaces_map(self) -> dict[str, FailureReason]:
         """Build map of disconnected interfaces with their failure reasons."""
-        return {
+        return dict.fromkeys(self._client_coordinator.missing_interface_ids, FailureReason.NETWORK) | {
             client.interface_id: (
                 reason
                 if (reason := client.state_machine.failure_reason) != FailureReason.NONE
@@ -850,7 +746,12 @@ class CentralUnit(
         current_state = self._central_state_machine.state
         clients = self._client_coordinator.clients
         # Note: all() returns True for empty iterables, so we must check clients exist
-        all_connected = bool(clients) and all(client.state == ClientState.CONNECTED for client in clients)
+        # An interface that could not be reached at the start has no client
+        all_connected = (
+            bool(clients)
+            and not self._client_coordinator.missing_interface_ids
+            and all(client.state == ClientState.CONNECTED for client in clients)
+        )
         any_connected = any(client.state == ClientState.CONNECTED for client in clients)
 
         # RUNNING: All clients connected
@@ -900,21 +801,17 @@ class CentralUnit(
                 failure_interface_id=failure_interface_id,
             )
 
-    async def _identify_ip_addr(self, *, port: int) -> str:
-        ip_addr: str | None = None
-        while ip_addr is None:
-            try:
-                ip_addr = await get_ip_addr(host=self._config.host, port=port)
-            except AioHomematicException:
-                ip_addr = LOCAL_HOST
-            if ip_addr is None:
-                schedule_cfg = self._config.schedule_timer_config
-                timeout_cfg = self._config.timeout_config
-                _LOGGER.warning(  # i18n-log: ignore
-                    "GET_IP_ADDR: Waiting for %.1f s,", schedule_cfg.connection_checker_interval
-                )
-                await asyncio.sleep(timeout_cfg.rpc_timeout / 10)
-        return ip_addr
+    async def _identify_ip_addr(self, *, port: int) -> str | None:
+        """Return the own address used towards the backend, None if it cannot be determined now."""
+        try:
+            return await get_ip_addr(host=self._config.host, port=port)
+        except AioHomematicException as ahexc:
+            _LOGGER.warning(  # i18n-log: ignore
+                "GET_IP_ADDR: Own address towards the backend of %s is unknown: %s",
+                self.name,
+                extract_exc_args(exc=ahexc),
+            )
+        return None
 
     def _on_system_status_event(self, *, event: SystemStatusChangedEvent) -> None:
         """Handle system status events and update central state machine accordingly."""
@@ -984,11 +881,157 @@ class CentralUnit(
             self._evaluate_central_state(trigger=f"triggered by {interface_id}")
             self._health_tracker.sync_central_state()
 
+    async def _prepare_callback(self) -> bool:
+        """
+        Determine the own address and listen on it.
+
+        Called before each registration at the backend: the own address may have changed since the
+        last one, or the port was taken.
+        """
+        async with self._callback_lock:
+            if self._config.enabled_interface_configs:
+                if (ip_addr := await self._identify_ip_addr(port=self._config.connection_check_port)) is not None:
+                    if self._rpc_callback_ip not in (IP_ANY_V4, ip_addr):
+                        _LOGGER.warning(  # i18n-log: ignore
+                            "PREPARE_CALLBACK: Own address of %s has changed from %s to %s",
+                            self.name,
+                            self._rpc_callback_ip,
+                            ip_addr,
+                        )
+                    self._rpc_callback_ip = ip_addr
+                    self._listen_ip_addr = self._config.listen_ip_addr or ip_addr
+                elif self._rpc_callback_ip == IP_ANY_V4:
+                    return False
+            return not self._config.enable_xml_rpc_server or await self._start_xml_rpc_server()
+
+    async def _release_resources(self) -> None:
+        """Release what belongs to this process. Needs no answer from the backend."""
+        await self._run_stop_step(
+            name="close JSON-RPC client", step=self._json_rpc_client.stop, wait_time=STOP_STEP_TIMEOUT
+        )
+        await self._run_stop_step(name="release XML-RPC server", step=self._release_xml_rpc_server)
+
+        _LOGGER.debug("STOP: Removing instance")
+        CENTRAL_REGISTRY.unregister(name=self.name)
+
+        # Clear cache coordinator subscriptions (device removed event subscription)
+        self._cache_coordinator.stop()
+        _LOGGER.debug("STOP: Cache coordinator subscriptions cleared")
+
+        # Clear event coordinator subscriptions (status event subscriptions)
+        self._event_coordinator.clear()
+        _LOGGER.debug("STOP: Event coordinator subscriptions cleared")
+
+        # Clear external subscriptions (from Home Assistant integration)
+        # These are subscriptions made via subscribe_to_device_removed(), subscribe_to_firmware_updated(), etc.
+        # The integration is responsible for unsubscribing, but we clean up as a fallback
+        self._event_coordinator.event_bus.clear_external_subscriptions()
+        _LOGGER.debug("STOP: External subscriptions cleared")
+
+        # Unsubscribe from system status events
+        self._unsubscribe_system_status()
+        _LOGGER.debug("STOP: Central system status subscription cleared")
+
+        # Log any leaked subscriptions before clearing (only when debug logging is enabled)
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            self._event_coordinator.event_bus.log_leaked_subscriptions()
+
+        # Clear EventBus subscriptions to prevent memory leaks
+        self._event_coordinator.event_bus.clear_subscriptions()
+        _LOGGER.debug("STOP: EventBus subscriptions cleared")
+
+        # Clear all in-memory caches (device_details, data_cache, parameter_visibility)
+        self._cache_coordinator.clear_on_stop()
+        _LOGGER.debug("STOP: In-memory caches cleared")
+
+        # Tasks that were created by the steps before, e.g. by a last event
+        await self.looper.cancel_tasks_and_wait(wait_time=STOP_STEP_TIMEOUT)
+        # A failed sign-off is an incident, too. The delayed save would keep this central alive until it runs.
+        await self._run_stop_step(name="save incidents", step=self._cache_coordinator.incident_store.flush)
+        _LOGGER.debug("STOP: Resources of central %s released", self.name)
+
+    async def _release_xml_rpc_server(self) -> None:
+        """Unregister from the XML-RPC server, and stop it if no other central uses it."""
+        if (xml_rpc_server := self._xml_rpc_server) is None:
+            return
+        self._xml_rpc_server = None
+        xml_rpc_server.remove_central(central=self)
+        if xml_rpc_server.no_central_assigned:
+            await xml_rpc_server.stop(only_if_unused=True)
+            _LOGGER.debug("RELEASE_XML_RPC_SERVER: Server stopped")
+        else:
+            _LOGGER.debug("RELEASE_XML_RPC_SERVER: Server NOT stopped. Another central is still registered")
+
     def _resolve_device_name(self, *, device_address: str) -> str | None:
         """Resolve a device address to its human-readable name."""
         if device := self._device_registry.get_device(address=device_address):
             return device.name
         return None
+
+    async def _run_stop_step(
+        self, *, name: str, step: Callable[[], Awaitable[None]], wait_time: float | None = None
+    ) -> None:
+        """Run one step of the stop. A step that fails or takes too long must not prevent the next one."""
+        try:
+            async with asyncio.timeout(wait_time):
+                await step()
+        except TimeoutError:
+            _LOGGER.warning(  # i18n-log: ignore
+                "STOP: Step '%s' of central %s was not finished in time", name, self.name
+            )
+        except Exception:
+            _LOGGER.exception("STOP: Step '%s' of central %s failed", name, self.name)  # i18n-log: ignore
+
+    async def _start(self) -> None:
+        """
+        Run the steps of the start.
+
+        A backend that cannot be reached ends the start, but is no error: the connection recovery
+        tries again, and completes the start with ClientCoordinator.finish_start.
+        """
+        if self._config.session_recorder_start:
+            await self._cache_coordinator.recorder.deactivate(
+                delay=self._config.session_recorder_start_for_seconds,
+                auto_save=True,
+                randomize_output=self._config.session_recorder_randomize_output,
+                use_ts_in_file_name=False,
+            )
+            _LOGGER.debug("START: Starting Recorder for %s seconds", self._config.session_recorder_start_for_seconds)
+
+        _LOGGER.debug("START: Initializing Central %s", self.name)
+        # The ids for the registration must be settled before the first init() and the first callback
+        await self._cache_coordinator.callback_id_store.ensure_ready()
+        # Before anything can fail: a central without its caches would replace the files at its stop
+        await self._cache_coordinator.load_persistent_caches()
+
+        if is_prepared := await self._prepare_callback():
+            # Device creation is done inside start_clients() before hub init
+            is_started = await self._client_coordinator.start_clients()
+            if is_started and self._config.start_direct:
+                await asyncio.gather(
+                    *(
+                        self._device_coordinator.refresh_device_descriptions_and_create_missing_devices(
+                            client=client,
+                            refresh_only_existing=False,
+                        )
+                        for client in self._client_coordinator.clients
+                    )
+                )
+        if self._config.enable_xml_rpc_server and not self._config.start_direct:
+            await self._start_scheduler()
+
+        # Transition central state machine based on client status
+        clients = self._client_coordinator.clients
+        _LOGGER.debug(
+            "START: Central %s is %s, clients: %s",
+            self.name,
+            self.state,
+            {c.interface_id: c.state.value for c in clients},
+        )
+        self._evaluate_central_state(
+            trigger="start() completed" if is_prepared else "callback server not ready", from_start=True
+        )
+        self._health_tracker.sync_central_state()
 
     async def _start_scheduler(self) -> None:
         """Start the background scheduler."""
@@ -1001,15 +1044,33 @@ class CentralUnit(
         if self._config.sysvar_value_change_enabled:
             await self._sysvar_value_change_listener.start()
 
-    async def _stop_scheduler(self) -> None:
-        """Stop the background scheduler."""
-        # before the clients stop and the JSON-RPC session is logged out: unsubscribe needs the session
-        await self._sysvar_value_change_listener.stop()
-        await self._scheduler.stop()
-        _LOGGER.debug(
-            "STOP_SCHEDULER: Stopped scheduler for %s",
-            self.name,
-        )
+    async def _start_xml_rpc_server(self) -> bool:
+        """Listen for the callbacks of the backend. Return if the server is ready."""
+        former_server = self._xml_rpc_server
+        if former_server is not None and former_server.started and former_server.listen_ip_addr == self._listen_ip_addr:
+            return True
+        try:
+            server = await rpc.create_async_xml_rpc_server(
+                ip_addr=self._listen_ip_addr,
+                port=self._config.listen_port_xml_rpc
+                or self._config.callback_port_xml_rpc
+                or self._config.default_callback_port_xml_rpc,
+            )
+        except OSError as oserr:
+            _LOGGER.error(
+                i18n.tr(
+                    key="log.central.start.callback_server_failed",
+                    name=self.name,
+                    reason=extract_exc_args(exc=oserr),
+                )
+            )
+            return False
+        # No suspension between the start of the server and the registration, see AsyncXmlRpcServer.stop
+        server.add_central(central=self)
+        await self._release_xml_rpc_server()
+        self._xml_rpc_server = server
+        self._listen_port_xml_rpc = server.listen_port
+        return True
 
 
 def _get_new_data_points(

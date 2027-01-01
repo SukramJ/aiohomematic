@@ -962,7 +962,7 @@ class TestClientCoordinatorEdgeCases:
         client = _FakeClient(interface_id="test-CUXD", interface=Interface.CUXD)
         coordinator._clients["test-CUXD"] = client  # type: ignore[assignment]
 
-        await coordinator._init_clients()
+        await coordinator._init_clients(clients=(client,))
 
         # Client should have been removed because interface not available
         assert "test-CUXD" not in coordinator._clients

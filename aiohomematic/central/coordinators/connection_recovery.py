@@ -81,7 +81,7 @@ from aiohomematic.metrics._protocols import RecoveryProviderForMetricsProtocol
 from aiohomematic.store.types import IncidentSeverity, IncidentType
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from aiohomematic.central.events import EventBus
     from aiohomematic.central.state_machine import CentralStateMachine
@@ -230,6 +230,7 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
 
     __slots__ = (
         "_active_recoveries",
+        "_callback_preparer",
         "_central_info",
         "_client_provider",
         "_config_provider",
@@ -262,6 +263,7 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
         hub_data_fetcher: HubDataFetcherProtocol | None = None,
         state_machine: CentralStateMachine | None = None,
         incident_recorder: IncidentRecorderProtocol | None = None,
+        callback_preparer: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         """
         Initialize the connection recovery coordinator.
@@ -277,6 +279,7 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
             hub_data_fetcher: Optional hub data fetcher for refreshing hub data after recovery
             state_machine: Optional central state machine
             incident_recorder: Optional incident recorder for diagnostic events
+            callback_preparer: Optional check of the own address and the callback server before a registration
 
         """
         self._central_info: Final = central_info
@@ -289,6 +292,7 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
         self._hub_data_fetcher = hub_data_fetcher
         self._state_machine = state_machine
         self._incident_recorder = incident_recorder
+        self._callback_preparer: Final = callback_preparer
 
         # Recovery state tracking
         self._recovery_states: dict[str, InterfaceRecoveryState] = {}
@@ -662,39 +666,45 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
         """
         Handle central state changed event.
 
-        Starts recovery when central transitions to FAILED state due to
-        startup failures (no clients connected). This ensures automatic
-        reconnection even when the backend wasn't available at startup.
+        Starts recovery of the interfaces that the startup did not reach. This ensures automatic
+        reconnection even when the backend wasn't (completely) available at startup.
         """
         if self._shutdown:
             return
 
-        # Only act when transitioning TO failed state
-        if event.new_state != CentralState.FAILED:
+        if event.new_state not in (CentralState.FAILED, CentralState.DEGRADED):
             return
 
-        # Check if this is a startup failure (no clients connected)
-        # vs a runtime failure (clients existed but lost connection)
-        # Note: trigger format is "no clients connected (<context>)" e.g.
-        # "no clients connected (start() completed)" — use startswith for robust matching.
-        if event.old_state == CentralState.INITIALIZING and (
-            event.trigger is not None and event.trigger.startswith("no clients connected")
-        ):
-            _LOGGER.info(  # i18n-log: ignore
-                "CONNECTION_RECOVERY: Central FAILED during startup (reason: %s), "
-                "starting heartbeat retry for automatic reconnection",
-                event.trigger,
-            )
+        # The start has ended, but not with all interfaces. Later losses are reported by the
+        # connection check. The regular retries are skipped: the start has waited for the ports already.
+        if event.old_state != CentralState.INITIALIZING:
+            return
 
-            # Enter failed state and start heartbeat timer
-            self._in_failed_state = True
-            self._start_heartbeat_timer()
+        interface_ids = tuple(
+            interface_config.interface_id
+            for interface_config in self._config_provider.config.enabled_interface_configs
+            if event.new_state == CentralState.FAILED
+            or not self._client_provider.has_client(interface_id=interface_config.interface_id)
+            or not self._client_provider.get_client(interface_id=interface_config.interface_id).available
+        )
+        if not interface_ids:
+            return
 
-            # Get all configured interfaces to initialize recovery state
-            for interface_config in self._config_provider.config.enabled_interface_configs:
-                if (interface_id := interface_config.interface_id) not in self._recovery_states:
-                    self._recovery_states[interface_id] = InterfaceRecoveryState(interface_id=interface_id)
-                self._failed_interfaces.add(interface_id)
+        _LOGGER.info(  # i18n-log: ignore
+            "CONNECTION_RECOVERY: Central %s after startup (reason: %s), "
+            "starting heartbeat retry for automatic reconnection of %s",
+            event.new_state.value.upper(),
+            event.trigger,
+            ", ".join(interface_ids),
+        )
+
+        # Enter failed state and start heartbeat timer
+        self._in_failed_state = True
+        self._start_heartbeat_timer()
+        for interface_id in interface_ids:
+            if interface_id not in self._recovery_states:
+                self._recovery_states[interface_id] = InterfaceRecoveryState(interface_id=interface_id)
+            self._failed_interfaces.add(interface_id)
 
     def _on_circuit_breaker_state_changed(self, *, event: CircuitBreakerStateChangedEvent) -> None:
         """Handle circuit breaker state change event."""
@@ -936,9 +946,12 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
         # would silently no-op on startup-failure recoveries triggered by the
         # heartbeat loop (central stays FAILED forever, entities stay
         # unavailable until the integration is reloaded).
+        # With another interface connected the central is DEGRADED and stays it: an
+        # interface that is gone for good would change the state with every heartbeat.
         self._active_recoveries.update(interface_ids)
         try:
-            self._transition_to_recovering()
+            if not self._has_connected_interface():
+                self._transition_to_recovering()
 
             async def throttled_recovery(interface_id: str) -> bool:
                 async with self._recovery_semaphore:
@@ -1062,82 +1075,43 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
         return True
 
     async def _stage_reconnect(self, *, interface_id: str) -> bool:
-        """Stage: Perform full client reconnection or creation."""
-        # Try to get existing client
+        """Stage: Perform full client reconnection or creation, and complete the start if it is not yet."""
+        client_coordinator = self._coordinator_provider.client_coordinator
         try:
-            client = self._client_provider.get_client(interface_id=interface_id)
-        except Exception:  # noqa: BLE001 - client-lookup failure means startup-failure path; any exception selects the creation branch
-            # Client doesn't exist (startup failure) - try to create just this client
-            _LOGGER.info(  # i18n-log: ignore
-                "CONNECTION_RECOVERY: Client %s doesn't exist, attempting to create",
-                interface_id,
-            )
-            try:
-                # Find the InterfaceConfig for this interface_id
-                interface_config = None
-                for config in self._config_provider.config.enabled_interface_configs:
-                    if config.interface_id == interface_id:
-                        interface_config = config
-                        break
-
-                if interface_config is None:
-                    _LOGGER.warning(  # i18n-log: ignore
-                        "CONNECTION_RECOVERY: No interface config found for %s",
-                        interface_id,
-                    )
-                    return False
-
-                # Call _create_client() directly to create just this one client
-                # pylint: disable=protected-access
-                if await self._coordinator_provider.client_coordinator._create_client(
-                    interface_config=interface_config
-                ):
-                    # Verify the client was created
-                    try:
-                        if (
-                            client := self._client_provider.get_client(interface_id=interface_id)
-                        ) is not None and client.available:
-                            _LOGGER.info(  # i18n-log: ignore
-                                "CONNECTION_RECOVERY: Client %s created and available",
-                                interface_id,
-                            )
-                            return True
-                    except Exception:  # noqa: BLE001, S110 - post-create verification is best-effort; any failure falls through to retry
-                        pass
-
+            # The backend calls back to the own address. It may have changed, or the port was taken before.
+            if self._callback_preparer is not None and not await self._callback_preparer():
                 _LOGGER.warning(  # i18n-log: ignore
-                    "CONNECTION_RECOVERY: Failed to create client for %s",
-                    interface_id,
-                )
-            except Exception:
-                _LOGGER.exception(  # i18n-log: ignore
-                    "CONNECTION_RECOVERY: Exception creating client for %s",
-                    interface_id,
-                )
-            return False
-        else:
-            # Client exists - perform reconnect
-            try:
-                await client.reconnect()
-            except Exception:
-                _LOGGER.exception(  # i18n-log: ignore
-                    "CONNECTION_RECOVERY: Reconnect exception for %s",
-                    interface_id,
+                    "CONNECTION_RECOVERY: Callback server is not ready for %s", interface_id
                 )
                 return False
 
-            if client.available:
+            if not self._client_provider.has_client(interface_id=interface_id):
                 _LOGGER.info(  # i18n-log: ignore
-                    "CONNECTION_RECOVERY: Reconnect succeeded for %s",
-                    interface_id,
+                    "CONNECTION_RECOVERY: Client %s doesn't exist, attempting to create", interface_id
                 )
-                return True
+                is_connected = await client_coordinator.start_client(interface_id=interface_id)
+            else:
+                client = self._client_provider.get_client(interface_id=interface_id)
+                await client.reconnect()
+                is_connected = client.available and await client_coordinator.finish_start()
+        except Exception:
+            _LOGGER.exception(  # i18n-log: ignore
+                "CONNECTION_RECOVERY: Reconnect exception for %s",
+                interface_id,
+            )
+            return False
 
+        if is_connected:
+            _LOGGER.info(  # i18n-log: ignore
+                "CONNECTION_RECOVERY: Reconnect succeeded for %s",
+                interface_id,
+            )
+        else:
             _LOGGER.warning(  # i18n-log: ignore
                 "CONNECTION_RECOVERY: Reconnect failed for %s - client not available",
                 interface_id,
             )
-            return False
+        return is_connected
 
     async def _stage_rpc_check(self, *, interface_id: str) -> bool:
         """Stage: Check RPC service availability."""
@@ -1188,7 +1162,7 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
                         interface_config.interface
                         in INTERFACES_REQUIRING_JSON_RPC_CLIENT - INTERFACES_REQUIRING_XML_RPC
                     ):
-                        port = get_json_rpc_default_port(tls=config.tls)
+                        port = config.json_port or get_json_rpc_default_port(tls=config.tls)
                         _LOGGER.debug(
                             "CONNECTION_RECOVERY: Using JSON-RPC port %d for %s",
                             port,
@@ -1202,7 +1176,7 @@ class ConnectionRecoveryCoordinator(RecoveryProviderForMetricsProtocol):
                 try:
                     client = self._client_provider.get_client(interface_id=interface_id)
                     if client.interface in INTERFACES_REQUIRING_JSON_RPC_CLIENT - INTERFACES_REQUIRING_XML_RPC:
-                        port = get_json_rpc_default_port(tls=config.tls)
+                        port = config.json_port or get_json_rpc_default_port(tls=config.tls)
                         _LOGGER.debug(
                             "CONNECTION_RECOVERY: Using JSON-RPC port %d for %s",
                             port,

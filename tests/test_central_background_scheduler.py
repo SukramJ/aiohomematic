@@ -1400,8 +1400,8 @@ class TestSchedulerConnectionIssueSleep:
         )
 
     @pytest.mark.asyncio
-    async def test_skipped_jobs_advance_schedule_during_connection_issue(self) -> None:
-        """Skipped jobs should advance their next_run during connection issues."""
+    async def test_skipped_jobs_stay_due_during_connection_issue(self) -> None:
+        """Jobs that wait for the next probe keep their turn, and do not turn the loop into a busy one."""
         central = MagicMock()
         central.name = "test-ccu"
         central.event_bus = MagicMock()
@@ -1440,15 +1440,21 @@ class TestSchedulerConnectionIssueSleep:
             if job.name == "_check_connection":
                 job._next_run = monotonic() + 1
 
-        async def stop_after_one_iteration(delay: float) -> None:
-            scheduler._active_event.clear()
+        sleep_delays: list[float] = []
 
-        with patch("asyncio.sleep", side_effect=stop_after_one_iteration):
+        async def stop_after_second_iteration(delay: float) -> None:
+            sleep_delays.append(delay)
+            if len(sleep_delays) == 2:
+                scheduler._active_event.clear()
+
+        with (
+            patch("aiohomematic.central.scheduler.SCHEDULER_PROBE_INTERVAL", 3600),
+            patch("asyncio.sleep", side_effect=stop_after_second_iteration),
+        ):
             await scheduler._run_scheduler_loop()
 
-        # Skipped jobs should have advanced their next_run past the original time
-        for job in non_connection_jobs:
-            assert job._next_run > past_time, f"Job {job.name} did not advance its next_run after being skipped"
+        assert len([job for job in non_connection_jobs if job._next_run > past_time]) == 1
+        assert min(sleep_delays) > 0.0
 
 
 class TestSchedulerJobClockIndependence:

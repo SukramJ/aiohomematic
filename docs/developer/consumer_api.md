@@ -68,6 +68,19 @@ finally:
     await central.stop()
 ```
 
+`start()` does not raise when the backend cannot be reached. Read `central.state` afterwards:
+
+| State      | Meaning                                                                                          |
+| ---------- | ------------------------------------------------------------------------------------------------ |
+| `RUNNING`  | All configured interfaces are connected.                                                         |
+| `DEGRADED` | Some interfaces are missing. The others work, and the missing ones are tried every 60 s.         |
+| `FAILED`   | No interface is connected, or the callback port is taken. The start is tried again the same way. |
+
+Devices of an interface that joins later are announced like new devices, so subscribe before `start()`.
+If `start()` is cancelled or raises, the central is stopped: create a new one.
+
+`stop()` takes 30 seconds at most, also if the backend does not answer. It can be called in every state.
+
 ### Simplified Setup Methods
 
 ```python

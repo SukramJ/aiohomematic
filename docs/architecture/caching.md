@@ -224,12 +224,13 @@ The `CacheCoordinator` manages all caches centrally.
 
 ### Lifecycle Methods
 
-| Method            | Purpose                             |
-| ----------------- | ----------------------------------- |
-| `load_all()`      | Load persistent caches on startup   |
-| `save_all()`      | Save persistent caches on shutdown  |
-| `clear_all()`     | Clear all caches (rebuild required) |
-| `clear_on_stop()` | Clear memory caches only            |
+| Method                     | Purpose                                                                       |
+| -------------------------- | ----------------------------------------------------------------------------- |
+| `load_persistent_caches()` | Load device and paramset descriptions from disk, before the backend is needed |
+| `load_all()`               | The same, if not done yet, then names and values from the backend             |
+| `save_all()`               | Save persistent caches on shutdown                                            |
+| `clear_all()`              | Clear all caches (rebuild required)                                           |
+| `clear_on_stop()`          | Clear memory caches only                                                      |
 
 ### Event Subscriptions
 

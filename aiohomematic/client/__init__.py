@@ -149,11 +149,15 @@ async def create_client(
         interface_config=interface_config,
         version=version,
     )
-    await client.init_client()
+    try:
+        await client.init_client()
+        if await client.check_connection_availability(handle_ping_pong=False):
+            return client
+    except BaseException:
+        await client.stop()
+        raise
 
-    if await client.check_connection_availability(handle_ping_pong=False):
-        return client
-
+    await client.stop()
     raise NoConnectionException(
         i18n.tr(key="exception.client.client_config.no_connection", interface_id=interface_config.interface_id)
     )

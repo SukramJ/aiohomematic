@@ -603,7 +603,8 @@ def convert_value(*, value: Any, target_type: ParameterType, value_list: tuple[s
         return _convert_value_noncached(value=value, target_type=target_type, value_list=norm_value_list)
 
 
-@lru_cache(maxsize=2048)
+# typed: 1, 1.0 and True are equal, but a text or an unconverted value keeps the difference
+@lru_cache(maxsize=2048, typed=True)
 def _convert_value_cached(*, value: Any, target_type: ParameterType, value_list: tuple[str, ...] | None) -> Any:
     return _convert_value_noncached(value=value, target_type=target_type, value_list=value_list)
 

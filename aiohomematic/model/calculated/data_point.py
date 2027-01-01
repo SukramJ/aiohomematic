@@ -9,7 +9,6 @@ Public API of this module is defined by __all__.
 from datetime import datetime
 import logging
 from typing import Final, Unpack, cast, override
-import weakref
 
 from aiohomematic import ccu_translations
 from aiohomematic.central.events import DataPointStateChangedEvent
@@ -42,14 +41,6 @@ from aiohomematic.property_decorators import DelegatedProperty, hm_property
 from aiohomematic.type_aliases import ParamType, UnsubscribeCallback
 
 _LOGGER: Final = logging.getLogger(__name__)
-
-
-def _cleanup_callbacks(callbacks: list[UnsubscribeCallback]) -> None:  # kwonly: disable
-    """Clean up subscription callbacks (invoked by weakref.finalize)."""
-    for unreg in callbacks:
-        if unreg is not None:
-            unreg()
-    callbacks.clear()
 
 
 # Key type for calculated data point dictionary
@@ -113,7 +104,6 @@ class CalculatedDataPoint[ParameterT: ParamType](BaseDataPoint, CallbackDataPoin
         self._multiplier: float = 1.0
         self._resolve_declared_source_data_points()
         self._post_init()
-        weakref.finalize(self, _cleanup_callbacks, self._unsubscribe_callbacks)
 
     @staticmethod
     def is_relevant_for_model(*, channel: ChannelProtocol) -> bool:

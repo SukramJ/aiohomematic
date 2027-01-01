@@ -23,6 +23,7 @@ from abc import ABC, abstractmethod
 import asyncio
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 from contextlib import suppress
 from enum import Enum, IntEnum, StrEnum, unique
 import errno
@@ -209,12 +210,33 @@ class _LimitedTransportMixin(xmlrpc.client.Transport):
     time bounds one that sends slowly. The size is counted on the wire and after decompression.
     """
 
+    _is_aborted: bool = False
     _timeout: float | None
+
+    def abort(self) -> None:
+        """
+        Close the connection for good and end a call that still waits for its answer.
+
+        Called by another thread than the one that waits. Closing a socket does not wake that
+        thread, a shutdown does.
+        """
+        self._is_aborted = True
+        if (connection := self._connection[1]) is not None and (sock := connection.sock) is not None:
+            with contextlib.suppress(OSError):
+                # not the method of an SSL socket, which takes the state from the thread that reads
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+        self.close()
 
     def make_connection(  # kwonly: disable
         self, host: tuple[str, dict[str, str]] | str
     ) -> http.client.HTTPConnection:
-        """Create or reuse a connection, with the timeout for connecting and sending."""
+        """
+        Create or reuse a connection, with the timeout for connecting and sending.
+
+        After abort() there is none: a call whose connection was lost is tried again otherwise.
+        """
+        if self._is_aborted:
+            raise ConnectionAbortedError(errno.ECONNABORTED, "Client is stopped")
         conn = super().make_connection(host)
         if self._timeout is not None:
             conn.timeout = self._timeout
@@ -501,7 +523,7 @@ class AioXmlRpcProxy(BaseRpcProxy, xmlrpc.client.ServerProxy):
         # ServerProxy doesn't accept timeout directly - it must be set on the transport
         # IMPORTANT: When using a custom transport, headers must be passed to the transport
         # directly, as ServerProxy won't add them to an existing transport.
-        transport: xmlrpc.client.Transport
+        transport: _TimeoutTransport | _TimeoutSafeTransport
         if tls:
             # Use HTTPS transport with timeout, SSL context, and auth headers
             ssl_context = self._kwargs.get(_CONTEXT)
@@ -517,6 +539,7 @@ class AioXmlRpcProxy(BaseRpcProxy, xmlrpc.client.ServerProxy):
             encoding=ISO_8859_1,
             headers=headers,
         )
+        self._transport: Final = transport
 
     async def do_init(self) -> None:
         """Initialize the xml rpc proxy."""
@@ -524,6 +547,13 @@ class AioXmlRpcProxy(BaseRpcProxy, xmlrpc.client.ServerProxy):
             # ping is missing in VirtualDevices interface but can be used.
             supported_methods.append(_RpcMethod.PING)
             self._supported_methods = tuple(supported_methods)
+
+    async def stop(self) -> None:
+        """Stop depending services and close the connection."""
+        try:
+            await super().stop()
+        finally:
+            self._transport.abort()
 
     async def _async_request(self, *args: Any, **kwargs: Any) -> Any:  # noqa: C901 - XML-RPC boundary: each except branch translates a distinct protocol/transport fault (SSL, OS, Fault, Protocol, ImproperConnectionState, Expat) with bespoke diagnostics
         """Call method on server side."""
@@ -581,9 +611,9 @@ class AioXmlRpcProxy(BaseRpcProxy, xmlrpc.client.ServerProxy):
             message = f"SSLError on {self._interface_id}: {extract_exc_args(exc=sslerr)}"
             # Log ERROR only on first occurrence, DEBUG for subsequent failures
             level = logging.DEBUG
-            if sslerr.args[0] in _SSL_ERROR_CODES:
+            if sslerr.errno in _SSL_ERROR_CODES:
                 message = (
-                    f"{message} - {sslerr.args[0]}: {sslerr.args[1]}. "
+                    f"{message} - {sslerr.errno}: {sslerr.strerror}. "
                     f"Please check your configuration for {self._interface_id}."
                 )
                 if self._connection_state.add_issue(issuer=self, iid=self._interface_id):
@@ -611,7 +641,7 @@ class AioXmlRpcProxy(BaseRpcProxy, xmlrpc.client.ServerProxy):
             # Log ERROR only on first occurrence, DEBUG for subsequent failures
             level = (
                 logging.ERROR
-                if oserr.args[0] in _OS_ERROR_CODES
+                if oserr.errno in _OS_ERROR_CODES
                 and self._connection_state.add_issue(issuer=self, iid=self._interface_id)
                 else logging.DEBUG
             )

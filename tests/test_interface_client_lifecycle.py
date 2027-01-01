@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 import time
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -509,6 +509,26 @@ class TestInterfaceClientInitializeProxy:
         assert client.state == ClientState.CONNECTED
         # Should have called init_proxy
         assert any(call[0] == "init_proxy" for call in backend.calls)
+
+    @pytest.mark.asyncio
+    async def test_init_proxy_with_another_address(self) -> None:
+        """A registration under the former address does not stay, if it could not be removed before."""
+        central = _FakeCentral()
+        backend = _FakeBackend()
+        client = _create_interface_client(central, backend)
+        await client.init_client()
+        await client.init_proxy()
+        former_url = client._get_init_url()
+        backend._deinit_proxy_should_fail = True
+        assert await client.deinit_proxy() == ProxyInitState.DE_INIT_FAILED
+        backend._deinit_proxy_should_fail = False
+        backend.calls.clear()
+
+        client.state_machine.transition_to(target=ClientState.DISCONNECTED)
+        with patch.object(type(client), "_get_init_url", return_value="http://192.0.2.2:1"):
+            await client.init_proxy()
+            await client.deinit_proxy()
+        assert [call[1] for call in backend.calls if call[0] == "deinit_proxy"] == [former_url, "http://192.0.2.2:1"]
 
 
 class TestInterfaceClientDeinitializeProxy:

@@ -96,7 +96,7 @@ class CentralDataCache(DataCacheProviderProtocol, DataCacheWriterProtocol, Cache
         self._central_info: Final = central_info
         self._stats: Final = CacheStatistics()
         # { key, value}
-        self._value_cache: Final[dict[Interface, Mapping[str, Any]]] = {}
+        self._value_cache: Final[dict[Interface, dict[str, Any]]] = {}
         self._refreshed_at: Final[dict[Interface, datetime]] = {}
         self._refresh_locks: Final[dict[Interface, asyncio.Lock]] = {}
         self._refresh_attempted_at: Final[dict[Interface, datetime]] = {}
@@ -118,8 +118,13 @@ class CentralDataCache(DataCacheProviderProtocol, DataCacheWriterProtocol, Cache
 
     def add_data(self, *, interface: Interface, all_device_data: Mapping[str, Any]) -> None:
         """Add data to cache."""
-        self._value_cache[interface] = all_device_data
+        self._value_cache[interface] = dict(all_device_data)
         self._refreshed_at[interface] = datetime.now()
+
+    def add_event_value(self, *, interface: Interface, channel_address: str, parameter: str, value: Any) -> None:
+        """Replace a value of the snapshot by a newer one."""
+        if values := self._value_cache.get(interface):
+            values[f"{interface}.{channel_address}.{parameter}"] = value
 
     def cleanup(self) -> None:
         """Force expiration check on all interfaces."""

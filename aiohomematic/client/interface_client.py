@@ -13,6 +13,7 @@ Public API
 
 import asyncio
 from collections.abc import Mapping
+import contextlib
 from datetime import datetime
 import logging
 import math
@@ -63,7 +64,14 @@ from aiohomematic.const import (
     SystemVariableData,
 )
 from aiohomematic.decorators import inspector
-from aiohomematic.exceptions import BaseHomematicException, ClientException, CommandSupersededError, ValidationException
+from aiohomematic.exceptions import (
+    BaseHomematicException,
+    CircuitBreakerOpenException,
+    ClientException,
+    CommandSupersededError,
+    NoConnectionException,
+    ValidationException,
+)
 from aiohomematic.interfaces.client import ClientDependenciesProtocol, ClientProtocol
 from aiohomematic.model.support import convert_value
 from aiohomematic.property_decorators import DelegatedProperty
@@ -109,6 +117,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         "_paramset_description_coalescer",
         "_ping_pong_tracker",
         "_reconnect_attempts",
+        "_registered_url",
         "_state_machine",
         "_unsubscribe_state_change",
         "_unsubscribe_system_status",
@@ -147,6 +156,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
             handler=self._on_client_state_changed_event,
         )
         self._callback_url_released: bool = False
+        self._registered_url: str | None = None
         self._connection_error_count: int = 0
         self._is_callback_alive: bool = True
         self._reconnect_attempts: int = 0
@@ -337,14 +347,16 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
     async def deinit_proxy(self) -> ProxyInitState:
         """De-initialize the proxy."""
         if not self._backend.capabilities.rpc_callback:
-            self._state_machine.transition_to(target=ClientState.DISCONNECTED, reason="no callback support")
+            if self._state_machine.can_transition_to(target=ClientState.DISCONNECTED):
+                self._state_machine.transition_to(target=ClientState.DISCONNECTED, reason="no callback support")
             return ProxyInitState.DE_INIT_SUCCESS
 
         if self.modified_at == INIT_DATETIME:
             return ProxyInitState.DE_INIT_SKIPPED
 
         try:
-            init_url = self._get_init_url()
+            # The own address may have changed since the registration
+            init_url = self._registered_url or self._get_init_url()
             _LOGGER.debug("PROXY_DE_INIT: init('%s')", init_url)
             await self._backend.deinit_proxy(init_url=init_url)
             self._state_machine.transition_to(target=ClientState.DISCONNECTED, reason="proxy de-initialized")
@@ -358,6 +370,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
             return ProxyInitState.DE_INIT_FAILED
 
         self._callback_url_released = True
+        self._registered_url = None
         self.modified_at = INIT_DATETIME
         return ProxyInitState.DE_INIT_SUCCESS
 
@@ -463,7 +476,12 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         """
         # Note: paramset_description can be an empty dict {} which is valid
         # (e.g., HmIP base device MASTER paramsets have no parameters)
-        paramset_description = await self._get_paramset_description(address=channel_address, paramset_key=paramset_key)
+        try:
+            paramset_description = await self._get_paramset_description(
+                address=channel_address, paramset_key=paramset_key
+            )
+        except CircuitBreakerOpenException, NoConnectionException:
+            return
         if paramset_description is not None:
             self._central.cache_coordinator.paramset_descriptions.add(
                 interface_id=self.interface_id,
@@ -474,7 +492,13 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
             )
 
     async def fetch_paramset_descriptions(self, *, device_description: DeviceDescription) -> None:
-        """Fetch paramsets for provided device description."""
+        """
+        Fetch paramsets for provided device description.
+
+        Raise NoConnectionException or CircuitBreakerOpenException if the backend does not
+        answer: the description stays incomplete until it is fetched again. A paramset the
+        backend refuses is left out.
+        """
         # For channels, use PARENT_TYPE (root device TYPE) for patch matching.
         # Root devices don't have PARENT_TYPE, so fall back to TYPE.
         device_type = device_description.get("PARENT_TYPE") or device_description["TYPE"]
@@ -638,13 +662,16 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         and unlike ``get_paramset_descriptions`` it does not skip any paramset keys.
         Useful for LINK paramsets which are not loaded during device discovery.
         """
-        return (
-            await self._get_paramset_description(
-                address=channel_address,
-                paramset_key=paramset_key,
+        try:
+            return (
+                await self._get_paramset_description(
+                    address=channel_address,
+                    paramset_key=paramset_key,
+                )
+                or {}
             )
-            or {}
-        )
+        except CircuitBreakerOpenException, NoConnectionException:
+            return {}
 
     async def get_paramset_descriptions(
         self, *, device_description: DeviceDescription
@@ -784,6 +811,11 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
             return ProxyInitState.INIT_FAILED
 
         await self.release_callback_url()
+        init_url = self._get_init_url()
+        if (former_url := self._registered_url) is not None and former_url != init_url:
+            # The own address has changed while the backend could not be reached to de-initialize
+            with contextlib.suppress(BaseHomematicException):
+                await self._backend.deinit_proxy(init_url=former_url)
 
         # Record modified_at before init to detect callback during init
         # This is used to work around VirtualDevices service bug where init()
@@ -792,7 +824,6 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         init_success = False
         try:
             self._ping_pong_tracker.clear()
-            init_url = self._get_init_url()
             _LOGGER.debug("PROXY_INIT: init('%s', '%s')", init_url, self.interface_id)
             await self._backend.init_proxy(init_url=init_url, interface_id=self._callback_id)
             init_success = True
@@ -823,6 +854,7 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
                 return ProxyInitState.INIT_FAILED
 
         if init_success:
+            self._registered_url = init_url
             self._state_machine.transition_to(target=ClientState.CONNECTED, reason="proxy initialized")
             self._mark_all_devices_forced_availability(forced_availability=ForcedDeviceAvailability.NOT_SET)
             _LOGGER.debug("PROXY_INIT: Proxy for %s initialized", self.interface_id)
@@ -1419,14 +1451,18 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         return dpk_values
 
     async def stop(self) -> None:
-        """Stop depending services."""
+        """Stop depending services. Valid in every state, and a second time."""
         self._command_retry_handler.cancel_retries_for_interface()
         await self._command_throttle.stop_and_wait()
         self._unsubscribe_state_change()
         self._unsubscribe_system_status()
-        self._state_machine.transition_to(target=ClientState.STOPPING, reason="stop() called")
-        await self._backend.stop()
-        self._state_machine.transition_to(target=ClientState.STOPPED, reason="services stopped")
+        if self._state_machine.can_transition_to(target=ClientState.STOPPING):
+            self._state_machine.transition_to(target=ClientState.STOPPING, reason="stop() called")
+        try:
+            await self._backend.stop()
+        finally:
+            if self._state_machine.can_transition_to(target=ClientState.STOPPED):
+                self._state_machine.transition_to(target=ClientState.STOPPED, reason="services stopped")
 
     async def suppress_service_message(
         self,
@@ -1684,6 +1720,8 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         async def _fetch() -> dict[str, ParameterData] | None:
             try:
                 return await self._backend.get_paramset_description(channel_address=address, paramset_key=paramset_key)
+            except CircuitBreakerOpenException, NoConnectionException:
+                raise
             except BaseHomematicException as bhexc:
                 _LOGGER.debug(
                     "GET_PARAMSET_DESCRIPTION failed with %s [%s] for %s address %s",

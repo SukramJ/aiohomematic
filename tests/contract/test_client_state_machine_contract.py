@@ -338,6 +338,21 @@ class TestValidTransitionsContract:
 # =============================================================================
 
 
+class TestStopContract:
+    """Contract: A client can be stopped in every state, because a central can be stopped at any time."""
+
+    @pytest.mark.parametrize(
+        "state", [state for state in ClientState if state not in (ClientState.STOPPING, ClientState.STOPPED)]
+    )
+    def test_stopping_is_valid_from_every_state(self, state: ClientState) -> None:
+        """Contract: every state that is not already an end -> STOPPING -> STOPPED."""
+        sm, _ = _create_state_machine()
+        sm._state = state
+        sm.transition_to(target=ClientState.STOPPING)
+        sm.transition_to(target=ClientState.STOPPED)
+        assert sm.state == ClientState.STOPPED
+
+
 class TestInvalidTransitionsContract:
     """Contract: Invalid state transitions must raise InvalidStateTransitionError."""
 
@@ -358,12 +373,6 @@ class TestInvalidTransitionsContract:
             sm.transition_to(target=ClientState.CONNECTED)
         assert exc_info.value.current == ClientState.CREATED
         assert exc_info.value.target == ClientState.CONNECTED
-
-    def test_created_to_stopping_is_invalid(self) -> None:
-        """Contract: CREATED -> STOPPING is invalid."""
-        sm, _ = _create_state_machine()
-        with pytest.raises(InvalidStateTransitionError):
-            sm.transition_to(target=ClientState.STOPPING)
 
     def test_initializing_to_connected_is_invalid(self) -> None:
         """Contract: INITIALIZING -> CONNECTED is invalid (must go through INITIALIZED)."""

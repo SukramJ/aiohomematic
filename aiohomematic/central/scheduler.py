@@ -37,6 +37,7 @@ from aiohomematic.central.events.internal import (
 from aiohomematic.const import (
     SCHEDULER_LOOP_SLEEP,
     SCHEDULER_NOT_STARTED_SLEEP,
+    SCHEDULER_PROBE_INTERVAL,
     CentralState,
     DataRefreshType,
     DeviceFirmwareState,
@@ -105,8 +106,8 @@ class SchedulerJob:
         await self._task()
 
     def schedule_next_execution(self) -> None:
-        """Schedule the next execution based on run_interval."""
-        self._next_run += self._run_interval
+        """Schedule the next execution based on run_interval. Runs missed during a pause are not made up for."""
+        self._next_run = max(self._next_run + self._run_interval, monotonic())
 
 
 class BackgroundScheduler:
@@ -238,8 +239,19 @@ class BackgroundScheduler:
         ]
 
     has_connection_issue: Final = DelegatedProperty[bool](
-        path="_connection_state_provider.connection_state.is_any_issue"
+        path="_connection_state_provider.connection_state.has_json_issue"
     )
+
+    @property
+    def _is_operational(self) -> bool:
+        """
+        Return True if at least one interface works.
+
+        While an interface recovers, the central is RECOVERING although others may still be connected.
+        """
+        return (state := self._central_info.state) in (CentralState.RUNNING, CentralState.DEGRADED) or (
+            state == CentralState.RECOVERING and any(client.available for client in self._client_coordinator.clients)
+        )
 
     @property
     def _primary_client_avaliable(self) -> bool:
@@ -294,23 +306,16 @@ class BackgroundScheduler:
         """
         _LOGGER.debug("CHECK_CONNECTION: Checking connection to server %s", self._central_info.name)
         try:
-            if not self._client_coordinator.all_clients_active:
+            if not self._client_coordinator.clients:
                 _LOGGER.error(
                     i18n.tr(
                         key="log.central.scheduler.check_connection.no_clients",
                         name=self._central_info.name,
                     )
                 )
-                # Emit ConnectionLostEvent for each inactive client
-                for client in self._client_coordinator.clients:
-                    if not client.available:
-                        await self._emit_connection_lost(
-                            interface_id=client.interface_id,
-                            reason="client_not_active",
-                        )
                 return
 
-            # Normal operation - perform client health checks
+            # An interface without a client is retried by the ConnectionRecoveryCoordinator
             for client in self._client_coordinator.clients:
                 if client.available is False or not await client.is_connected() or not client.is_callback_alive():
                     # Connection loss detected - emit event for ConnectionRecoveryCoordinator
@@ -521,11 +526,8 @@ class BackgroundScheduler:
             raise
 
     async def _refresh_client_data(self) -> None:
-        """Refresh client data for polled interfaces."""
-        if not self._central_info.available:
-            return
-
-        if (poll_clients := self._client_coordinator.poll_clients) is not None and len(poll_clients) > 0:
+        """Refresh client data for polled interfaces. Each one only depends on its own connection."""
+        if poll_clients := tuple(client for client in self._client_coordinator.poll_clients or () if client.available):
             _LOGGER.debug("REFRESH_CLIENT_DATA: Loading data for %s", self._central_info.name)
             await asyncio.gather(*(self._refresh_single_client(client=client) for client in poll_clients))
 
@@ -799,56 +801,54 @@ class BackgroundScheduler:
             raise
 
     async def _run_scheduler_loop(self) -> None:
-        """Execute the main scheduler loop that runs jobs based on their schedule."""
+        """
+        Execute the main scheduler loop that runs jobs based on their schedule.
+
+        The jobs depend on the interface they use, not on the others: they check the connection of
+        their client themselves. Only a JSON-RPC issue pauses them, because they share that
+        connection. One due job after the other goes on as a probe then, the longest overdue
+        first: nothing but a successful request ends the issue, and not every job makes one.
+        """
         connection_issue_logged = False
+        next_probe = 0.0
         while self.is_active:
-            # Wait until central is operational (RUNNING or DEGRADED)
-            # DEGRADED means at least one interface is working, so scheduler should run
-            if (current_state := self._central_info.state) not in (CentralState.RUNNING, CentralState.DEGRADED):
+            if not self._is_operational:
                 _LOGGER.debug(
                     "Scheduler: Waiting until central %s is operational (current: %s)",
                     self._central_info.name,
-                    current_state.value,
+                    self._central_info.state.value,
                 )
                 await asyncio.sleep(SCHEDULER_NOT_STARTED_SLEEP)
                 continue
 
-            # Check for connection issues - pause most jobs when connection is down
-            # Only _check_connection continues to run to detect reconnection
-            has_issue = self.has_connection_issue
-            if has_issue and not connection_issue_logged:
+            if (has_issue := self.has_connection_issue) != connection_issue_logged:
                 _LOGGER.debug(
-                    "Scheduler: Pausing jobs due to connection issue for %s (connection check continues)",
+                    "Scheduler: %s for %s",
+                    "Pausing jobs due to a JSON-RPC issue" if has_issue else "Resuming jobs",
                     self._central_info.name,
                 )
-                connection_issue_logged = True
-            elif not has_issue and connection_issue_logged:
-                _LOGGER.debug(
-                    "Scheduler: Resuming jobs after connection restored for %s",
-                    self._central_info.name,
-                )
-                connection_issue_logged = False
+                connection_issue_logged = has_issue
 
             # Execute ready jobs
             any_executed = False
-            for job in self._scheduler_jobs:
+            for job in sorted(self._scheduler_jobs, key=lambda job: job.next_run):
                 if not self.is_active or not job.ready:
                     continue
 
-                # Skip non-connection-check jobs when there's a connection issue
-                # This prevents unnecessary RPC calls and log spam during CCU restart
-                if has_issue and job.name != "_check_connection":
-                    if job.ready:
-                        job.schedule_next_execution()
-                    continue
+                if is_probe := self.has_connection_issue and job.name != "_check_connection":
+                    if monotonic() < next_probe:
+                        continue
+                    next_probe = monotonic() + SCHEDULER_PROBE_INTERVAL
 
                 try:
                     await job.run()
                 except Exception:
-                    _LOGGER.exception(  # i18n-log: ignore
+                    _LOGGER.log(  # i18n-log: ignore
+                        logging.DEBUG if is_probe else logging.ERROR,
                         "SCHEDULER: Job %s failed for %s",
                         job.name,
                         self._central_info.name,
+                        exc_info=True,
                     )
                 job.schedule_next_execution()
                 any_executed = True
@@ -860,13 +860,10 @@ class BackgroundScheduler:
             if not any_executed:
                 now = monotonic()
                 try:
-                    # Only consider jobs eligible to run in current state
-                    eligible_jobs = (
-                        job for job in self._scheduler_jobs if not has_issue or job.name == "_check_connection"
-                    )
-                    next_due = min(job.next_run for job in eligible_jobs)
+                    next_due = min(job.next_run for job in self._scheduler_jobs)
                     # Sleep until the next task, capped at 1s for responsiveness
-                    delay = max(0.0, next_due - now)
+                    # Jobs that wait for the next probe are overdue
+                    delay = 1.0 if self.has_connection_issue else max(0.0, next_due - now)
                     await asyncio.sleep(min(1.0, delay))
                 except ValueError:
                     # No jobs configured; use default sleep

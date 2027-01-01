@@ -33,6 +33,7 @@ from aiohomematic.const import (
     MAX_RPC_NEW_DEVICES_TASKS,
     MAX_RPC_PARALLEL_DEVICE_TASKS,
     PORT_ANY,
+    STOP_STEP_TIMEOUT,
     Parameter,
     SystemEventType,
     UpdateDeviceHint,
@@ -791,8 +792,8 @@ class AsyncXmlRpcServer:
         *,
         central: RpcServerCentralProtocol,
     ) -> None:
-        """Register a central unit."""
-        if central.name not in self._centrals:
+        """Register a central unit. It replaces another one of its name, which was not stopped."""
+        if (entry := self._centrals.get(central.name)) is None or entry.central is not central:
             self._centrals[central.name] = _AsyncCentralEntry(central=central)
 
     def remove_central(
@@ -801,7 +802,7 @@ class AsyncXmlRpcServer:
         central: RpcServerCentralProtocol,
     ) -> None:
         """Unregister a central unit."""
-        if central.name in self._centrals:
+        if (entry := self._centrals.get(central.name)) is not None and entry.central is central:
             del self._centrals[central.name]
 
     def resolve_callback_id(self, *, callback_id: str) -> tuple[_AsyncCentralEntry, str] | None:
@@ -832,23 +833,27 @@ class AsyncXmlRpcServer:
             if self._started:
                 return
 
+            # A central that waited for the lock while the server was stopped starts it again
+            self._instances.setdefault((self._ip_addr, self._requested_port), self)
+
             self._runner = web.AppRunner(
                 self._app,
                 access_log=None,  # Disable access logging
                 keepalive_timeout=_KEEPALIVE_TIMEOUT,
-            )
-            await self._runner.setup()
-
-            self._site = web.TCPSite(
-                self._runner,
-                self._ip_addr,
-                self._requested_port,
-                reuse_address=True,
+                shutdown_timeout=STOP_STEP_TIMEOUT,
             )
             try:
+                await self._runner.setup()
+                self._site = web.TCPSite(
+                    self._runner,
+                    self._ip_addr,
+                    self._requested_port,
+                    reuse_address=True,
+                )
                 await self._site.start()
-            except OSError:
+            except BaseException:
                 # Clean up on failure to prevent resource leaks
+                self._forget_instance()
                 await self._cleanup_partial_start()
                 raise
 
@@ -868,31 +873,29 @@ class AsyncXmlRpcServer:
                 self._actual_port,
             )
 
-    async def stop(self) -> None:
-        """Stop the HTTP server."""
-        if not self._started:
-            return
+    async def stop(self, *, only_if_unused: bool = False) -> None:
+        """Stop the HTTP server. Optionally keep it, if a central has registered in the meantime."""
+        # The same lock as for the start: a central must not register with a server that is being stopped
+        async with self._start_lock:
+            if not self._started or (only_if_unused and not self.no_central_assigned):
+                return
 
-        _LOGGER.debug("Stopping AsyncXmlRpcServer")
+            _LOGGER.debug("Stopping AsyncXmlRpcServer")
+            self._started = False
+            self._forget_instance()
 
-        if self._site:
-            await self._site.stop()
-            self._site = None
+            if self._site:
+                await self._site.stop()
+                self._site = None
 
-        if self._runner:
-            await self._runner.cleanup()
-            self._runner = None
+            if self._runner:
+                await self._runner.cleanup()
+                self._runner = None
 
-        # Cancel and wait for background tasks
-        await self._cancel_background_tasks()
+            # Cancel and wait for background tasks
+            await self._cancel_background_tasks()
 
-        self._started = False
-
-        # Remove from instances
-        if (key := (self._ip_addr, self._requested_port)) in self._instances:
-            del self._instances[key]
-
-        _LOGGER.debug("AsyncXmlRpcServer stopped")
+            _LOGGER.debug("AsyncXmlRpcServer stopped")
 
     async def _cancel_background_tasks(self) -> None:
         """Cancel all background tasks and wait for them to complete."""
@@ -914,6 +917,11 @@ class AsyncXmlRpcServer:
         """Emit the error counter metric (if central registered)."""
         if event_bus := self._event_bus:
             emit_counter(event_bus=event_bus, key=MetricKeys.rpc_server_error())
+
+    def _forget_instance(self) -> None:
+        """Forget this server, but not another one that has taken its place."""
+        if self._instances.get(key := (self._ip_addr, self._requested_port)) is self:
+            del self._instances[key]
 
     async def _handle_health_check(
         self,
@@ -1027,8 +1035,10 @@ async def create_async_xml_rpc_server(
 ) -> AsyncXmlRpcServer:
     """Create and start an async XML-RPC server."""
     server = AsyncXmlRpcServer(ip_addr=ip_addr, port=port)
-    if not server.started:
-        await server.start()
+    # Also if it is started: start() waits for a stop that is running
+    was_started = server.started
+    await server.start()
+    if not was_started:
         _LOGGER.debug(
             "CREATE_ASYNC_XML_RPC_SERVER: Starting AsyncXmlRpcServer listening on %s:%i",
             server.listen_ip_addr,

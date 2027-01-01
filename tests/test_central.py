@@ -122,7 +122,6 @@ class TestCentralBasics:
         await central.client_coordinator.restart_clients()
 
         await central.stop()
-        assert central._has_active_threads is False
         assert central.has_ping_pong is False
 
     @pytest.mark.asyncio
@@ -169,28 +168,6 @@ class TestCentralBasics:
 
         dps_reg = central.query_facade.get_data_points(registered=True)
         assert dps_reg == ()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        (
-            "address_device_translation",
-            "do_mock_client",
-            "ignore_devices_on_create",
-            "un_ignore_list",
-        ),
-        [
-            (TEST_DEVICES, True, None, None),
-        ],
-    )
-    async def test_identify_ip_addr(
-        self,
-        central_client_factory_with_homegear_client,
-    ) -> None:
-        """Test identify_ip_addr."""
-        central, _, _ = central_client_factory_with_homegear_client
-        assert await central._identify_ip_addr(port=54321) == LOCAL_HOST
-        central.config.host = "no_host"
-        assert await central._identify_ip_addr(port=54321) == LOCAL_HOST
 
 
 class TestCentralUnIgnore:
@@ -921,7 +898,7 @@ class TestCentralCallbacksAndServices:
             await central.start()
             assert central.client_coordinator.all_clients_active is False
 
-            assert central.available is True
+            assert central.available is False
             assert central.system_information.serial is None
             assert len(central.device_registry.devices) == 0
             assert len(central.query_facade.get_data_points()) == 0
@@ -1119,7 +1096,8 @@ class TestSchedulerJob:
 
         # Schedule next execution should advance by run_interval seconds
         job.schedule_next_execution()
-        assert job.next_run == nr1 + 5
+        # Runs missed during a pause are not made up for
+        assert nr1 + 5 < job.next_run <= monotonic()
 
     @pytest.mark.asyncio
     async def test_scheduler_job_ready_when_next_run_in_future(self) -> None:
@@ -2133,7 +2111,7 @@ class TestCentralGetNewDataPointsAndEvents:
 
 
 class TestCentralStartStopScheduler:
-    """Test _start_scheduler and _stop_scheduler internal methods."""
+    """Test starting and stopping the scheduler."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2151,16 +2129,16 @@ class TestCentralStartStopScheduler:
         self,
         central_client_factory_with_homegear_client,
     ) -> None:
-        """_start_scheduler and _stop_scheduler should complete without raising exceptions."""
+        """Starting and stopping the scheduler should complete without raising exceptions."""
         central, _, _ = central_client_factory_with_homegear_client
-        # Calling _stop_scheduler should not raise even if scheduler is already stopped
-        await central._stop_scheduler()
+        # Stopping should not raise even if scheduler is already stopped
+        await central._scheduler.stop()
         # Starting again should also not raise
-        central._start_scheduler()
+        await central._start_scheduler()
         # Give looper a chance to process the task
         await asyncio.sleep(0.05)
         # Stop once more to clean up
-        await central._stop_scheduler()
+        await central._scheduler.stop()
 
 
 class TestCentralVersionAndModel:

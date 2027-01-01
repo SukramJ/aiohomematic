@@ -36,6 +36,11 @@ class CentralConnectionState:
         self._event_bus_provider: Final = event_bus_provider
 
     @property
+    def has_json_issue(self) -> bool:
+        """Return True if the JSON-RPC connection, which all interfaces share, has an issue."""
+        return len(self._json_issues) > 0
+
+    @property
     def is_any_issue(self) -> bool:
         """Return True if any connection issue exists."""
         return len(self._json_issues) > 0 or len(self._rpc_proxy_issues) > 0

@@ -10,6 +10,7 @@ Public API
 - HomegearBackend: Backend for Homegear and godevccu systems
 """
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -28,7 +29,7 @@ from aiohomematic.const import (
     SystemInformation,
     SystemVariableData,
 )
-from aiohomematic.exceptions import BaseHomematicException
+from aiohomematic.exceptions import BaseHomematicException, CircuitBreakerOpenException, NoConnectionException
 from aiohomematic.schemas import normalize_device_description
 from aiohomematic.support import extract_exc_args
 
@@ -188,6 +189,9 @@ class HomegearBackend(BaseBackend):
                 dict[str, ParameterData],
                 await self._proxy_read.getParamsetDescription(channel_address, paramset_key),
             )
+        except CircuitBreakerOpenException, NoConnectionException:
+            # No answer, as opposed to the refusal below: the caller has to ask again
+            raise
         except BaseHomematicException as bhexc:
             _LOGGER.debug(
                 "GET_PARAMSET_DESCRIPTION failed: %s [%s] for %s/%s",
@@ -265,5 +269,4 @@ class HomegearBackend(BaseBackend):
 
     async def stop(self) -> None:
         """Stop the backend."""
-        await self._proxy.stop()
-        await self._proxy_read.stop()
+        await asyncio.gather(self._proxy.stop(), self._proxy_read.stop())

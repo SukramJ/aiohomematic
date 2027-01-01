@@ -9,7 +9,6 @@ Public API of this module is defined by __all__.
 from datetime import datetime
 import logging
 from typing import Final, Unpack, override
-import weakref
 
 from aiohomematic import ccu_translations
 from aiohomematic.central.events import DataPointStateChangedEvent
@@ -42,14 +41,6 @@ from aiohomematic.type_aliases import UnsubscribeCallback
 __all__ = ["CombinedDataPoint"]
 
 _LOGGER: Final = logging.getLogger(__name__)
-
-
-def _cleanup_callbacks(callbacks: list[UnsubscribeCallback]) -> None:  # kwonly: disable
-    """Clean up subscription callbacks (invoked by weakref.finalize)."""
-    for unreg in callbacks:
-        if unreg is not None:
-            unreg()
-    callbacks.clear()
 
 
 class CombinedDataPoint[ParameterT](BaseDataPoint, CallbackDataPointProtocol):
@@ -109,7 +100,6 @@ class CombinedDataPoint[ParameterT](BaseDataPoint, CallbackDataPointProtocol):
         self._service: bool = False
         self._operations: int = Operations.WRITE
         self._unit: str | None = None
-        weakref.finalize(self, _cleanup_callbacks, self._unsubscribe_callbacks)
 
     _relevant_data_points: Final = DelegatedProperty[tuple[GenericDataPointProtocolAny, ...]](
         path="_readable_data_points"

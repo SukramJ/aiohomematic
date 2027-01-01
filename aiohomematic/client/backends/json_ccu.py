@@ -13,6 +13,8 @@ Public API
 import logging
 from typing import TYPE_CHECKING, Any, Final, cast
 
+from aiohttp import ClientError
+
 from aiohomematic import i18n
 from aiohomematic.client.backends.base import BaseBackend
 from aiohomematic.client.backends.capabilities import JSON_CCU_CAPABILITIES
@@ -28,7 +30,12 @@ from aiohomematic.const import (
     ParamsetKey,
     SystemInformation,
 )
-from aiohomematic.exceptions import BaseHomematicException, ClientException
+from aiohomematic.exceptions import (
+    BaseHomematicException,
+    CircuitBreakerOpenException,
+    ClientException,
+    NoConnectionException,
+)
 from aiohomematic.schemas import normalize_device_description
 from aiohomematic.support import extract_exc_args
 
@@ -143,7 +150,12 @@ class JsonCcuBackend(BaseBackend):
                     paramset_key=paramset_key,
                 ),
             )
+        except CircuitBreakerOpenException, NoConnectionException:
+            # No answer, as opposed to the refusal below: the caller has to ask again
+            raise
         except BaseHomematicException as bhexc:
+            if not await self._is_answering(exc=bhexc):
+                raise NoConnectionException(bhexc) from bhexc
             _LOGGER.debug(
                 "GET_PARAMSET_DESCRIPTION failed: %s [%s] for %s/%s",
                 bhexc.name,
@@ -243,3 +255,17 @@ class JsonCcuBackend(BaseBackend):
         ):
             return parameter_data["TYPE"]
         return None
+
+    async def _is_answering(self, *, exc: BaseHomematicException) -> bool:
+        """
+        Return if an error is the answer of the interface, e.g. a refusal.
+
+        A connection that fails, and an interface process that is down behind a working web server,
+        raise the same exception as a refusal.
+        """
+        if isinstance(exc.__cause__, (ClientError, OSError)):
+            return False
+        try:
+            return await self._json_rpc.is_present(interface=self._interface)
+        except BaseHomematicException:
+            return False

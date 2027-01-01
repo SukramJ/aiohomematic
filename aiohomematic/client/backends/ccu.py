@@ -41,7 +41,7 @@ from aiohomematic.const import (
     SystemUpdateData,
     SystemVariableData,
 )
-from aiohomematic.exceptions import BaseHomematicException
+from aiohomematic.exceptions import BaseHomematicException, CircuitBreakerOpenException, NoConnectionException
 from aiohomematic.schemas import normalize_device_description
 from aiohomematic.support import extract_exc_args, limit_log_text
 
@@ -344,6 +344,9 @@ class CcuBackend(BaseBackend):
                 dict[str, ParameterData],
                 await self._proxy_read.getParamsetDescription(channel_address, paramset_key),
             )
+        except CircuitBreakerOpenException, NoConnectionException:
+            # No answer, as opposed to the refusal below: the caller has to ask again
+            raise
         except BaseHomematicException as bhexc:
             _LOGGER.debug(
                 "GET_PARAMSET_DESCRIPTION failed: %s [%s] for %s/%s",
@@ -510,8 +513,7 @@ class CcuBackend(BaseBackend):
 
     async def stop(self) -> None:
         """Stop the backend and release resources."""
-        await self._proxy.stop()
-        await self._proxy_read.stop()
+        await asyncio.gather(self._proxy.stop(), self._proxy_read.stop())
 
     async def suppress_service_message(
         self,

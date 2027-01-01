@@ -14,7 +14,6 @@ Public API of this module is defined by __all__.
 from collections.abc import Mapping
 import logging
 from typing import Any, Final, cast, override
-import weakref
 
 from aiohomematic import ccu_translations, i18n
 from aiohomematic.central.events import DataPointStateChangedEvent
@@ -70,13 +69,6 @@ __all__ = [
 ]
 
 _LOGGER: Final = logging.getLogger(__name__)
-
-
-def _cleanup_callbacks(callbacks: list[UnsubscribeCallback]) -> None:  # kwonly: disable
-    """Clean up subscription callbacks (invoked by weakref.finalize)."""
-    for unsub in callbacks:
-        unsub()
-    callbacks.clear()
 
 
 _PARAMETER_NAME: Final = "WEEK_PROFILE"
@@ -148,7 +140,6 @@ class ScheduleChannelSwitch(BaseDataPoint, ScheduleChannelSwitchProtocol):
                 handler=lambda *, event: self.publish_data_point_updated_event(),  # noqa: PLW0108 - lambda discards event kwarg; publish_data_point_updated_event does not accept it  # pylint: disable=unnecessary-lambda
             )
         )
-        weakref.finalize(self, _cleanup_callbacks, self._unsubscribe_callbacks)
 
     channel_key: Final = DelegatedProperty[str](path="_channel_key")
     target_channel_info: Final = DelegatedProperty[TargetChannelInfo](path="_target_channel_info")
@@ -248,7 +239,6 @@ class WeekProfileDataPoint(BaseDataPoint, WeekProfileDataPointProtocol):
         )
         self._dp_channel_locks: GenericDataPointProtocolAny | None = None
         self._unsubscribe_callbacks: list[UnsubscribeCallback] = []
-        weakref.finalize(self, _cleanup_callbacks, self._unsubscribe_callbacks)
 
     available_target_channels: Final = DelegatedProperty[Mapping[str, TargetChannelInfo]](
         path="_available_target_channels"

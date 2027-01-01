@@ -91,7 +91,6 @@ class EventCoordinator(
         "_event_bus",
         "_health_tracker",
         "_last_event_seen_for_interface",
-        "_status_unsubscribes",
         "_task_scheduler",
     )
 
@@ -127,11 +126,9 @@ class EventCoordinator(
         # Store last event seen monotonic timestamp by interface_id (DST-safe)
         self._last_event_monotonic_for_interface: Final[dict[str, float]] = {}
 
-        # Store data point subscription unsubscribe callbacks for cleanup
-        self._data_point_unsubscribes: Final[list[Callable[[], None]]] = []
-
-        # Store status subscription unsubscribe callbacks for cleanup
-        self._status_unsubscribes: Final[list[Callable[[], None]]] = []
+        # Unsubscribe callbacks by the id() of the data point, whose handlers keep it alive meanwhile.
+        # Its dpk is no key: a data point and an event can have the same one.
+        self._data_point_unsubscribes: Final[dict[int, list[Callable[[], None]]]] = {}
 
     event_bus: Final = DelegatedProperty[EventBus](path="_event_bus")
 
@@ -156,7 +153,7 @@ class EventCoordinator(
                 if event.dpk == data_point.dpk:
                     await data_point.event(value=event.value, received_at=event.received_at)
 
-            self._data_point_unsubscribes.append(
+            self._data_point_unsubscribes.setdefault(id(data_point), []).append(
                 self._event_bus.subscribe(
                     event_type=DataPointValueReceivedEvent, event_key=data_point.dpk, handler=event_handler
                 )
@@ -167,15 +164,10 @@ class EventCoordinator(
 
     def clear(self) -> None:
         """Clear all event subscriptions created by this coordinator."""
-        # Clear data point value event subscriptions
-        for unsubscribe in self._data_point_unsubscribes:
-            unsubscribe()
+        for unsubscribes in self._data_point_unsubscribes.values():
+            for unsubscribe in unsubscribes:
+                unsubscribe()
         self._data_point_unsubscribes.clear()
-
-        # Clear status event subscriptions
-        for unsubscribe in self._status_unsubscribes:
-            unsubscribe()
-        self._status_unsubscribes.clear()
 
     @callback_event
     async def data_point_event(self, *, interface_id: str, channel_address: str, parameter: str, value: Any) -> None:
@@ -384,6 +376,11 @@ class EventCoordinator(
         elif system_event == SystemEventType.HUB_REFRESHED:
             self._emit_hub_refreshed_event(timestamp=timestamp, **kwargs)
 
+    def remove_data_point_subscription(self, *, data_point: BaseParameterDataPointProtocolAny) -> None:
+        """End the event subscriptions of a removed data point."""
+        for unsubscribe in self._data_point_unsubscribes.pop(id(data_point), ()):
+            unsubscribe()
+
     def set_last_event_seen_for_interface(self, *, interface_id: str) -> None:
         """
         Set the last event seen timestamp for an interface.
@@ -419,7 +416,7 @@ class EventCoordinator(
             if event.dpk == data_point.dpk:
                 data_point.update_status(status_value=event.status_value)
 
-        self._status_unsubscribes.append(
+        self._data_point_unsubscribes.setdefault(id(data_point), []).append(
             self._event_bus.subscribe(
                 event_type=DataPointStatusReceivedEvent,
                 event_key=data_point.dpk,

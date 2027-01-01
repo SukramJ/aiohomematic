@@ -39,6 +39,8 @@
   not noticed. Events did not arrive until the next restart.
 - **A full disk or a crash while saving no longer loses stored files.** Files that cannot be read no longer stop the
   start, and the history of incidents is kept and saved at the stop.
+- **A system variable of the type text that was deleted on the CCU is removed**, like those of the other types. It also
+  follows a change of its marker for extended system variables now.
 - **The configured JSON-RPC port is used** to check if the CCU can be reached again.
 
 # Version 2026.12.17 (2026-12-31)

@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2021-2026
-"""Tests for the detection and removal of missing programs in the hub."""
+"""Tests for the detection and removal of missing programs and system variables in the hub."""
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from aiohomematic.const import ProgramData
+from aiohomematic.const import HubValueType, ProgramData, SystemVariableData
 from aiohomematic.model.hub import Hub
 
 
@@ -71,3 +71,32 @@ class TestMissingPrograms:
         hub, _ = _create_hub(registered=("A", "B"), received=received)
 
         assert hub._identify_missing_program_ids(programs=tuple(_program(pid=pid) for pid in received)) == missing
+
+
+class TestMissingSystemVariables:
+    """Tests for system variables that the backend no longer reports."""
+
+    @pytest.mark.parametrize("data_type", list(HubValueType))
+    @pytest.mark.parametrize(
+        ("received", "missing"),
+        [
+            ({"A": False}, {"B"}),
+            ({"A": False, "B": False}, set()),
+            ({"A": False, "B": True}, {"B"}),
+        ],
+        ids=["deleted", "unchanged", "marked_as_extended"],
+    )
+    def test_identify_missing_variable_ids(
+        self, data_type: HubValueType, received: dict[str, bool], missing: set[str]
+    ) -> None:
+        """Identify the same way for every type what is gone, or needs another data point."""
+        hub, manager = _create_hub(registered=(), received=())
+        manager.sysvar_data_points = tuple(
+            SimpleNamespace(vid=vid, data_type=data_type, is_extended=False) for vid in ("A", "B")
+        )
+        variables = tuple(
+            SystemVariableData(vid=vid, legacy_name=vid, value=None, data_type=data_type, extended_sysvar=extended)
+            for vid, extended in received.items()
+        )
+
+        assert hub._identify_missing_variable_ids(variables=variables) == missing

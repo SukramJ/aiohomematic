@@ -718,15 +718,11 @@ class Hub(HubProtocol):
     def _identify_missing_variable_ids(self, *, variables: tuple[SystemVariableData, ...]) -> set[str]:
         """Identify missing variables."""
         variable_ids: dict[str, bool] = {x.vid: x.extended_sysvar for x in variables}
-        missing_variable_ids: list[str] = []
-        for dp in self._hub_data_point_manager.sysvar_data_points:
-            if dp.data_type == HubValueType.STRING:
-                continue
-            if (vid := dp.vid) is not None and (
-                vid not in variable_ids or (dp.is_extended is not variable_ids.get(vid))
-            ):
-                missing_variable_ids.append(vid)
-        return set(missing_variable_ids)
+        return {
+            vid
+            for dp in self._hub_data_point_manager.sysvar_data_points
+            if (vid := dp.vid) is not None and (vid not in variable_ids or dp.is_extended is not variable_ids.get(vid))
+        }
 
     async def _on_client_state_changed(self, *, event: ClientStateChangedEvent) -> None:
         """Handle client state change event for reactive connectivity updates."""

@@ -26,6 +26,7 @@ import json
 import logging
 import threading
 from typing import Any, Final
+import zlib
 
 __all__ = [
     "MASTER_SENDER_TYPE",
@@ -197,8 +198,9 @@ class _EasymodeStore:
             data_bytes = files(_DATA_PACKAGE).joinpath(_ARCHIVE_FILENAME).read_bytes()
             raw_json = gzip.decompress(data_bytes)
             result: dict[str, Any] = json.loads(raw_json)
-        except (FileNotFoundError, ModuleNotFoundError, json.JSONDecodeError, OSError) as err:
-            _LOGGER.debug("Failed to load %s/%s: %s", _DATA_PACKAGE, _ARCHIVE_FILENAME, err)
+        except (ImportError, OSError, EOFError, zlib.error, ValueError) as err:
+            # A consumer works without it, but with technical names only
+            _LOGGER.warning("Failed to load %s/%s: %s", _DATA_PACKAGE, _ARCHIVE_FILENAME, err)  # i18n-log: ignore
             return None
         else:
             return result

@@ -153,8 +153,9 @@ def _assert_released(*, central: CentralUnit) -> None:
     assert central.client_coordinator.clients == ()
     assert not rpc.AsyncXmlRpcServer._instances
     assert not central._scheduler.is_active
-    # The last events may still be on their way, but nothing that waits
-    assert not [task for task in central.looper._tasks if not task.get_name().startswith("event_bus_publish")]  # type: ignore[attr-defined]
+    # The last events and file accesses may still be on their way, but nothing that waits
+    tasks = [task for task in central.looper._tasks if isinstance(task, asyncio.Task)]  # type: ignore[attr-defined]
+    assert not [task for task in tasks if not task.get_name().startswith("event_bus_publish")]
 
 
 class TestStop:

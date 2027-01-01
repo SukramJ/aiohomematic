@@ -712,9 +712,8 @@ class Hub(HubProtocol):
 
     def _identify_missing_program_ids(self, *, programs: tuple[ProgramData, ...]) -> set[str]:
         """Identify missing programs."""
-        return {
-            dp.pid for dp in self._hub_data_point_manager.program_data_points if dp.pid not in [x.pid for x in programs]
-        }
+        program_ids = {program.pid for program in programs}
+        return {dp.pid for dp in self._hub_data_point_manager.program_data_points if dp.pid not in program_ids}
 
     def _identify_missing_variable_ids(self, *, variables: tuple[SystemVariableData, ...]) -> set[str]:
         """Identify missing variables."""

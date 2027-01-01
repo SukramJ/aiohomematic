@@ -1,3 +1,44 @@
+# Version 2027.1.1 (2027-01-01)
+
+## What's Changed
+
+### Added
+
+- **A start that is cut short is completed later.** If the CCU, one of its interfaces or the port for the callbacks is
+  not available, the connection recovery goes on with the start, including programs and system variables. It tries again
+  every 60 seconds.
+- **You can go back to this version from a newer one**: stored files with a newer format are discarded, and their
+  content is fetched again.
+
+### Changed
+
+- **The reachable interfaces work although another one cannot be reached at the start.** The central is `DEGRADED` and
+  the missing interface joins later. Before, one missing interface ended the whole start.
+- **A taken callback port no longer raises in `CentralUnit.start()`.** The central is `FAILED` and tries again.
+- **`CentralUnit.available` follows the primary interface.** Programs and system variables stay available while another
+  interface is down. A central without clients is not available.
+- **A device whose descriptions could not be read is created later** instead of with missing entities. A device the CCU
+  refuses to describe is created as before.
+- **A central that is `DEGRADED` publishes its state again** when another interface is lost or comes back.
+
+### Fixed
+
+- **A key press was reported several times** after a device had been built anew, e.g. by a firmware update. Each rebuild
+  added one. Removed devices also stayed in memory.
+- **A stop could take minutes while the CCU did not answer**, and an error in one step left the rest behind, e.g. the
+  callback server. A stop now takes 30 seconds at most.
+- **A cancelled start left its connections, tasks and the callback server behind.**
+- **One interface that is down no longer stops the regular jobs of the others**, such as polling and the update of
+  programs and system variables.
+- **Values that arrived while the devices were created at the start were lost** until the next change.
+- **Setting the clock back**, e.g. at the end of the daylight saving time, stopped the polling of CUxD and CCU-Jack for
+  an hour.
+- **The own address was taken for `127.0.0.1`** when it could not be determined at the start, and a changed address was
+  not noticed. Events did not arrive until the next restart.
+- **A full disk or a crash while saving no longer loses stored files.** Files that cannot be read no longer stop the
+  start, and the history of incidents is kept and saved at the stop.
+- **The configured JSON-RPC port is used** to check if the CCU can be reached again.
+
 # Version 2026.12.17 (2026-12-31)
 
 ## What's Changed

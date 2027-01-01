@@ -179,9 +179,7 @@ class StorageFactoryProtocol(Protocol):
     factory or a Home Assistant store factory, enabling transparent
     substitution of storage backends.
 
-    HomematicIP Local implements this protocol with a factory that
-    creates HA Store instances. aiohomematic provides LocalStorageFactory
-    as the default implementation.
+    aiohomematic provides LocalStorageFactory as the default implementation.
     """
 
     def create_storage(

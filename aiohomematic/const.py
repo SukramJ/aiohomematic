@@ -333,6 +333,8 @@ XML_RPC_STOP_TIMEOUT: Final = 2 if _TEST_SPEEDUP else 5
 # Limits of the steps of a stop in seconds. Home Assistant gives all integrations together 100 s.
 STOP_SIGN_OFF_TIMEOUT: Final = 2 if _TEST_SPEEDUP else 10  # de-init of all interfaces
 STOP_STEP_TIMEOUT: Final = 2 if _TEST_SPEEDUP else 5  # every other step that waits for something
+# The steps of a stop that wait for others, together. Releasing what belongs to this process follows.
+STOP_TIMEOUT: Final = 6 if _TEST_SPEEDUP else 15
 # Length of a text of the backend or a user in a log line, an exception or an incident.
 MAX_LOG_TEXT_LENGTH: Final = 500
 VALUE_CHANGE_POLL_TIMEOUT_MARGIN: Final = 10.0  # s on top of maxWait for the HTTP timeout

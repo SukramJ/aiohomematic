@@ -364,12 +364,17 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
             return False
         return await self.finish_start()
 
-    async def stop_clients(self) -> None:
+    async def stop_clients(self, *, sign_off: bool = True) -> None:
         """
         Stop all clients.
 
         The backend gets a limited time to confirm the de-initialization. What belongs to this
         process is released in any case.
+
+        Args:
+        ----
+            sign_off: False to only release what belongs to this process
+
         """
         _LOGGER.debug("STOP_CLIENTS: Stopping clients for %s", self._central_info.name)
 
@@ -378,8 +383,9 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
         _LOGGER.debug("STOP_CLIENTS: Unsubscribed from health record events")
 
         try:
-            async with asyncio.timeout(STOP_SIGN_OFF_TIMEOUT):
-                await self._de_init_clients()
+            if sign_off:
+                async with asyncio.timeout(STOP_SIGN_OFF_TIMEOUT):
+                    await self._de_init_clients()
         except TimeoutError:
             _LOGGER.warning(  # i18n-log: ignore
                 "STOP_CLIENTS: No answer to the de-initialization from the backend of %s", self._central_info.name

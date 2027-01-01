@@ -19,8 +19,16 @@ import pytest
 
 from aiohomematic.central import CENTRAL_REGISTRY, CentralConfig, CentralUnit, rpc_server as rpc
 from aiohomematic.central.coordinators import connection_recovery
+from aiohomematic.central.events import CentralStateChangedEvent
 from aiohomematic.client import InterfaceConfig
-from aiohomematic.const import STOP_SIGN_OFF_TIMEOUT, STOP_STEP_TIMEOUT, CentralState, Interface
+from aiohomematic.const import (
+    STOP_SIGN_OFF_TIMEOUT,
+    STOP_STEP_TIMEOUT,
+    STOP_TIMEOUT,
+    CentralState,
+    ClientState,
+    Interface,
+)
 from aiohomematic.exceptions import AioHomematicException
 from aiohomematic.support import get_ip_addr
 from aiohomematic_test_support import const
@@ -157,6 +165,21 @@ class TestStop:
         _assert_released(central=central)
 
     @pytest.mark.asyncio
+    async def test_hanging_step_does_not_keep_the_rest(self, ccu: GodevccuProcess, tmp_path: Path) -> None:
+        """Not even a step without an own limit delays the stop for long, and the clients are released."""
+        central = await _create_central(ccu=ccu, storage_directory=tmp_path)
+        await central.start()
+
+        async def hang(*_: Any, **__: Any) -> None:
+            await asyncio.sleep(3600)
+
+        started = time.monotonic()
+        with patch.object(type(central.cache_coordinator), "save_all", hang):
+            await central.stop()
+        assert time.monotonic() - started < STOP_TIMEOUT + 3 * STOP_STEP_TIMEOUT
+        _assert_released(central=central)
+
+    @pytest.mark.asyncio
     async def test_silent_backend(self, ccu: GodevccuProcess, tmp_path: Path) -> None:
         """A backend that accepts connections, but answers nothing, does not keep Home Assistant from stopping."""
         central = await _create_central(ccu=ccu, storage_directory=tmp_path)
@@ -173,6 +196,41 @@ class TestStop:
         await asyncio.wait({call}, timeout=10)
         assert call.done()
         call.exception()
+
+
+@pytest.mark.asyncio
+async def test_second_lost_interface_is_reported(ccu: GodevccuProcess, tmp_path: Path) -> None:
+    """The state stays DEGRADED, but the availability of the hub can depend on the second one."""
+    central = await _create_central(
+        ccu=ccu,
+        storage_directory=tmp_path,
+        ports={
+            Interface.BIDCOS_RF: ccu.ports["xmlrpc"],
+            Interface.HMIP_RF: ccu.ports["xmlrpc"],
+            Interface.BIDCOS_WIRED: _free_port(),
+        },
+    )
+    events: list[CentralStateChangedEvent] = []
+    try:
+        await central.start()
+        await _wait_for(central=central, state=CentralState.DEGRADED, devices=2)
+        central.connection_recovery_coordinator.stop()  # it changes the state as well
+        await asyncio.sleep(0.1)
+        central.event_bus.subscribe(
+            event_type=CentralStateChangedEvent, event_key=None, handler=lambda *, event: events.append(event)
+        )
+        client = central.client_coordinator.get_client(interface=Interface.BIDCOS_RF)
+        client._state_machine.transition_to(target=ClientState.DISCONNECTED)
+        deadline = time.monotonic() + 5
+        while not events and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert [event.new_state for event in events] == [CentralState.DEGRADED]
+        assert set(central._central_state_machine.degraded_interfaces) == {
+            f"{_CENTRAL_NAME}-BidCos-RF",
+            f"{_CENTRAL_NAME}-BidCos-Wired",
+        }
+    finally:
+        await central.stop()
 
 
 class TestStart:

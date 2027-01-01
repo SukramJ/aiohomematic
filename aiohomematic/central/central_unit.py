@@ -44,6 +44,7 @@ from aiohomematic.const import (
     PORT_ANY,
     PRIMARY_CLIENT_CANDIDATE_INTERFACES,
     STOP_STEP_TIMEOUT,
+    STOP_TIMEOUT,
     BackupData,
     CentralState,
     ClientState,
@@ -646,30 +647,10 @@ class CentralUnit(
         _LOGGER.debug("STOP: Stopping Central %s", self.name)
 
         try:
-            # First what is lost otherwise
-            await self._run_stop_step(
-                name="save files",
-                step=partial(self.save_files, save_device_descriptions=True, save_paramset_descriptions=True),
-            )
-            await self._run_stop_step(name="save incidents", step=self._cache_coordinator.incident_store.flush)
-
-            self._metrics_observer.stop()
-            self._connection_recovery_coordinator.stop()
-            # before the clients stop and the JSON-RPC session is logged out: unsubscribe needs the session
-            await self._run_stop_step(
-                name="stop system variable listener",
-                step=self._sysvar_value_change_listener.stop,
-                wait_time=STOP_STEP_TIMEOUT,
-            )
-            await self._run_stop_step(name="stop scheduler", step=self._scheduler.stop, wait_time=STOP_STEP_TIMEOUT)
-            # A recovery or a fetch that goes on would occupy the connection and change the state of the clients
-            await self.looper.cancel_tasks_and_wait(wait_time=STOP_STEP_TIMEOUT)
-
-            await self._run_stop_step(name="stop clients", step=self._client_coordinator.stop_clients)
-            if self._json_rpc_client.is_activated:
-                await self._run_stop_step(
-                    name="log out", step=self._json_rpc_client.logout, wait_time=STOP_STEP_TIMEOUT
-                )
+            async with asyncio.timeout(STOP_TIMEOUT):
+                await self._sign_off()
+        except TimeoutError:
+            _LOGGER.warning("STOP: Central %s is stopped without waiting any longer", self.name)  # i18n-log: ignore
         finally:
             await self._release_resources()
 
@@ -772,15 +753,22 @@ class CentralUnit(
         elif (
             any_connected
             and not all_connected
-            and (from_start or current_state == CentralState.RUNNING)
-            and self._central_state_machine.can_transition_to(target=CentralState.DEGRADED)
+            and (from_start or current_state in (CentralState.RUNNING, CentralState.DEGRADED))
         ):
             degraded_interfaces = self._build_degraded_interfaces_map()
-            self._central_state_machine.transition_to(
-                target=CentralState.DEGRADED,
-                reason=f"clients not connected: {', '.join(degraded_interfaces.keys())}",
-                degraded_interfaces=degraded_interfaces,
+            # Another interface is lost or back: the state is the same, but the consumer shows the
+            # interfaces, and the availability of the hub depends on one of them
+            is_changed = (
+                current_state == CentralState.DEGRADED
+                and degraded_interfaces.keys() != self._central_state_machine.degraded_interfaces.keys()
             )
+            if is_changed or self._central_state_machine.can_transition_to(target=CentralState.DEGRADED):
+                self._central_state_machine.transition_to(
+                    target=CentralState.DEGRADED,
+                    reason=f"clients not connected: {', '.join(degraded_interfaces.keys())}",
+                    force=is_changed,
+                    degraded_interfaces=degraded_interfaces,
+                )
         # FAILED: No clients connected
         # from_start: allowed from INITIALIZING, uses coordinator's cached failure info
         # event handler: only from RUNNING/DEGRADED, determines failure from client states
@@ -906,10 +894,16 @@ class CentralUnit(
 
     async def _release_resources(self) -> None:
         """Release what belongs to this process. Needs no answer from the backend."""
-        await self._run_stop_step(
-            name="close JSON-RPC client", step=self._json_rpc_client.stop, wait_time=STOP_STEP_TIMEOUT
+        if self._client_coordinator.has_clients:
+            await self._run_stop_step(
+                name="release clients", step=partial(self._client_coordinator.stop_clients, sign_off=False)
+            )
+        await asyncio.gather(
+            self._run_stop_step(
+                name="close JSON-RPC client", step=self._json_rpc_client.stop, wait_time=STOP_STEP_TIMEOUT
+            ),
+            self._run_stop_step(name="release XML-RPC server", step=self._release_xml_rpc_server),
         )
-        await self._run_stop_step(name="release XML-RPC server", step=self._release_xml_rpc_server)
 
         _LOGGER.debug("STOP: Removing instance")
         CENTRAL_REGISTRY.unregister(name=self.name)
@@ -981,6 +975,31 @@ class CentralUnit(
             )
         except Exception:
             _LOGGER.exception("STOP: Step '%s' of central %s failed", name, self.name)  # i18n-log: ignore
+
+    async def _sign_off(self) -> None:
+        """Run the steps of the stop that wait for the disk, for running jobs or for the backend."""
+        # First what is lost otherwise
+        await self._run_stop_step(
+            name="save files",
+            step=partial(self.save_files, save_device_descriptions=True, save_paramset_descriptions=True),
+        )
+        await self._run_stop_step(name="save incidents", step=self._cache_coordinator.incident_store.flush)
+
+        self._metrics_observer.stop()
+        self._connection_recovery_coordinator.stop()
+        # before the clients stop and the JSON-RPC session is logged out: unsubscribe needs the session
+        await self._run_stop_step(
+            name="stop system variable listener",
+            step=self._sysvar_value_change_listener.stop,
+            wait_time=STOP_STEP_TIMEOUT,
+        )
+        await self._run_stop_step(name="stop scheduler", step=self._scheduler.stop, wait_time=STOP_STEP_TIMEOUT)
+        # A recovery or a fetch that goes on would occupy the connection and change the state of the clients
+        await self.looper.cancel_tasks_and_wait(wait_time=STOP_STEP_TIMEOUT)
+
+        await self._run_stop_step(name="stop clients", step=self._client_coordinator.stop_clients)
+        if self._json_rpc_client.is_activated:
+            await self._run_stop_step(name="log out", step=self._json_rpc_client.logout, wait_time=STOP_STEP_TIMEOUT)
 
     async def _start(self) -> None:
         """

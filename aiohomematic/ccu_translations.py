@@ -27,6 +27,7 @@ import json
 import logging
 import threading
 from typing import Any, Final
+import zlib
 
 __all__ = [
     "get_channel_type_translation",
@@ -89,8 +90,11 @@ class _TranslationStore:
             data_bytes = files(_DATA_PACKAGE).joinpath(_EXTRACT_ARCHIVE_FILENAME).read_bytes()
             raw_json = gzip.decompress(data_bytes)
             result: dict[str, Any] = json.loads(raw_json)
-        except (FileNotFoundError, ModuleNotFoundError, json.JSONDecodeError, OSError) as err:
-            _LOGGER.debug("Failed to load %s/%s: %s", _DATA_PACKAGE, _EXTRACT_ARCHIVE_FILENAME, err)
+        except (ImportError, OSError, EOFError, zlib.error, ValueError) as err:
+            # A consumer works without it, but with technical names only
+            _LOGGER.warning(  # i18n-log: ignore
+                "Failed to load %s/%s: %s", _DATA_PACKAGE, _EXTRACT_ARCHIVE_FILENAME, err
+            )
             return {}
         else:
             return result
@@ -102,7 +106,7 @@ class _TranslationStore:
             data_bytes = files(_CUSTOM_PACKAGE).joinpath(filename).read_bytes()
             raw: dict[str, str] = json.loads(data_bytes)
             target.update({k.lower(): v for k, v in raw.items()})
-        except (FileNotFoundError, ModuleNotFoundError, json.JSONDecodeError) as err:
+        except (ImportError, OSError, ValueError) as err:
             _LOGGER.debug("Failed to load %s/%s: %s", _CUSTOM_PACKAGE, filename, err)
 
     def get(self, *, category: str, locale: str) -> dict[str, str]:

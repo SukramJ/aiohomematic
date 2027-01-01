@@ -63,7 +63,14 @@ from aiohomematic.const import (
     SystemVariableData,
 )
 from aiohomematic.decorators import inspector
-from aiohomematic.exceptions import BaseHomematicException, ClientException, CommandSupersededError, ValidationException
+from aiohomematic.exceptions import (
+    BaseHomematicException,
+    CircuitBreakerOpenException,
+    ClientException,
+    CommandSupersededError,
+    NoConnectionException,
+    ValidationException,
+)
 from aiohomematic.interfaces.client import ClientDependenciesProtocol, ClientProtocol
 from aiohomematic.model.support import convert_value
 from aiohomematic.property_decorators import DelegatedProperty
@@ -463,7 +470,12 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         """
         # Note: paramset_description can be an empty dict {} which is valid
         # (e.g., HmIP base device MASTER paramsets have no parameters)
-        paramset_description = await self._get_paramset_description(address=channel_address, paramset_key=paramset_key)
+        try:
+            paramset_description = await self._get_paramset_description(
+                address=channel_address, paramset_key=paramset_key
+            )
+        except CircuitBreakerOpenException, NoConnectionException:
+            return
         if paramset_description is not None:
             self._central.cache_coordinator.paramset_descriptions.add(
                 interface_id=self.interface_id,
@@ -474,7 +486,13 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
             )
 
     async def fetch_paramset_descriptions(self, *, device_description: DeviceDescription) -> None:
-        """Fetch paramsets for provided device description."""
+        """
+        Fetch paramsets for provided device description.
+
+        Raise NoConnectionException or CircuitBreakerOpenException if the backend does not
+        answer: the description stays incomplete until it is fetched again. A paramset the
+        backend refuses is left out.
+        """
         # For channels, use PARENT_TYPE (root device TYPE) for patch matching.
         # Root devices don't have PARENT_TYPE, so fall back to TYPE.
         device_type = device_description.get("PARENT_TYPE") or device_description["TYPE"]
@@ -638,13 +656,16 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         and unlike ``get_paramset_descriptions`` it does not skip any paramset keys.
         Useful for LINK paramsets which are not loaded during device discovery.
         """
-        return (
-            await self._get_paramset_description(
-                address=channel_address,
-                paramset_key=paramset_key,
+        try:
+            return (
+                await self._get_paramset_description(
+                    address=channel_address,
+                    paramset_key=paramset_key,
+                )
+                or {}
             )
-            or {}
-        )
+        except CircuitBreakerOpenException, NoConnectionException:
+            return {}
 
     async def get_paramset_descriptions(
         self, *, device_description: DeviceDescription
@@ -1684,6 +1705,8 @@ class InterfaceClient(ClientProtocol, LogContextMixin):
         async def _fetch() -> dict[str, ParameterData] | None:
             try:
                 return await self._backend.get_paramset_description(channel_address=address, paramset_key=paramset_key)
+            except CircuitBreakerOpenException, NoConnectionException:
+                raise
             except BaseHomematicException as bhexc:
                 _LOGGER.debug(
                     "GET_PARAMSET_DESCRIPTION failed with %s [%s] for %s address %s",

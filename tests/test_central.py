@@ -2156,7 +2156,7 @@ class TestCentralStartStopScheduler:
         # Calling _stop_scheduler should not raise even if scheduler is already stopped
         await central._stop_scheduler()
         # Starting again should also not raise
-        central._start_scheduler()
+        await central._start_scheduler()
         # Give looper a chance to process the task
         await asyncio.sleep(0.05)
         # Stop once more to clean up

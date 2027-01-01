@@ -28,7 +28,12 @@ from aiohomematic.const import (
     ParamsetKey,
     SystemInformation,
 )
-from aiohomematic.exceptions import BaseHomematicException, ClientException
+from aiohomematic.exceptions import (
+    BaseHomematicException,
+    CircuitBreakerOpenException,
+    ClientException,
+    NoConnectionException,
+)
 from aiohomematic.schemas import normalize_device_description
 from aiohomematic.support import extract_exc_args
 
@@ -143,6 +148,9 @@ class JsonCcuBackend(BaseBackend):
                     paramset_key=paramset_key,
                 ),
             )
+        except CircuitBreakerOpenException, NoConnectionException:
+            # No answer, as opposed to the refusal below: the caller has to ask again
+            raise
         except BaseHomematicException as bhexc:
             _LOGGER.debug(
                 "GET_PARAMSET_DESCRIPTION failed: %s [%s] for %s/%s",

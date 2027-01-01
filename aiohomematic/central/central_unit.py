@@ -688,7 +688,7 @@ class CentralUnit(
             # Device creation is now done inside start_clients() before hub init
             await self._client_coordinator.start_clients()
             if self._config.enable_xml_rpc_server:
-                self._start_scheduler()
+                await self._start_scheduler()
 
         # Transition central state machine based on client status
         clients = self._client_coordinator.clients
@@ -990,22 +990,16 @@ class CentralUnit(
             return device.name
         return None
 
-    def _start_scheduler(self) -> None:
+    async def _start_scheduler(self) -> None:
         """Start the background scheduler."""
         _LOGGER.debug(
             "START_SCHEDULER: Starting scheduler for %s",
             self.name,
         )
-        # Schedule async start() method via looper
-        self._looper.create_task(
-            target=self._scheduler.start(),
-            name=f"start_scheduler_{self.name}",
-        )
+        # Awaited, not scheduled: a stop that follows at once must find them started.
+        await self._scheduler.start()
         if self._config.sysvar_value_change_enabled:
-            self._looper.create_task(
-                target=self._sysvar_value_change_listener.start(),
-                name=f"start_sysvar_value_change_{self.name}",
-            )
+            await self._sysvar_value_change_listener.start()
 
     async def _stop_scheduler(self) -> None:
         """Stop the background scheduler."""

@@ -28,7 +28,7 @@ from aiohomematic.const import (
     SystemInformation,
     SystemVariableData,
 )
-from aiohomematic.exceptions import BaseHomematicException
+from aiohomematic.exceptions import BaseHomematicException, CircuitBreakerOpenException, NoConnectionException
 from aiohomematic.schemas import normalize_device_description
 from aiohomematic.support import extract_exc_args
 
@@ -188,6 +188,9 @@ class HomegearBackend(BaseBackend):
                 dict[str, ParameterData],
                 await self._proxy_read.getParamsetDescription(channel_address, paramset_key),
             )
+        except CircuitBreakerOpenException, NoConnectionException:
+            # No answer, as opposed to the refusal below: the caller has to ask again
+            raise
         except BaseHomematicException as bhexc:
             _LOGGER.debug(
                 "GET_PARAMSET_DESCRIPTION failed: %s [%s] for %s/%s",

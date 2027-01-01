@@ -395,9 +395,6 @@ class Hub(HubProtocol):
             "Scheduled" if scheduled else "Manual",
             self._central_info.name,
         )
-        if not self._central_info.available:
-            return
-
         # Fetch install mode for each interface using the appropriate client
         for interface, install_mode_dp in self._install_mode_dps.items():
             try:

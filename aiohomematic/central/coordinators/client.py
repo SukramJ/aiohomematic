@@ -121,8 +121,15 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
 
     @property
     def available(self) -> bool:
-        """Return if all clients are available."""
-        return all(client.available for client in self._clients.values())
+        """
+        Return if the backend is available.
+
+        The hub data come from the primary client. Another interface that is down only concerns
+        its own devices. Without a primary client all clients have to be available.
+        """
+        if (primary_client := self.primary_client) is not None:
+            return primary_client.available
+        return bool(self._clients) and all(client.available for client in self._clients.values())
 
     @property
     def clients(self) -> tuple[ClientProtocol, ...]:

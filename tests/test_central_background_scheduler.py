@@ -145,7 +145,7 @@ class TestBackgroundSchedulerBasics:
         central.config.enable_device_firmware_check = True
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -174,7 +174,7 @@ class TestBackgroundSchedulerBasics:
         central.config.enable_device_firmware_check = True
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -209,7 +209,7 @@ class TestBackgroundSchedulerBasics:
         central.config.enable_device_firmware_check = True
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -245,7 +245,7 @@ class TestBackgroundSchedulerBasics:
         central.config.enable_device_firmware_check = True
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -282,7 +282,7 @@ class TestBackgroundSchedulerBasics:
         central.config.enable_device_firmware_check = True
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -313,7 +313,7 @@ class TestBackgroundSchedulerBasics:
         central.config.enable_device_firmware_check = True
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -349,7 +349,7 @@ class TestBackgroundSchedulerEventHandling:
         central.config.enable_device_firmware_check = True
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -389,7 +389,7 @@ class TestBackgroundSchedulerEventHandling:
         central.config.enable_device_firmware_check = True
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -434,7 +434,7 @@ class TestBackgroundSchedulerJobExecution:
         type(central).all_clients_active = PropertyMock(side_effect=RuntimeError("unexpected error"))
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -466,7 +466,7 @@ class TestBackgroundSchedulerJobExecution:
         central.all_clients_active = True
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -500,7 +500,7 @@ class TestBackgroundSchedulerJobExecution:
         central.all_clients_active = True
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -530,7 +530,7 @@ class TestBackgroundSchedulerJobExecution:
         central.available = True
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -565,7 +565,7 @@ class TestBackgroundSchedulerJobExecution:
         central.available = False
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -610,7 +610,7 @@ class TestBackgroundSchedulerJobExecution:
         central.set_last_event_seen_for_interface = MagicMock()
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -647,7 +647,7 @@ class TestBackgroundSchedulerJobExecution:
         central.hub_coordinator.fetch_program_data = AsyncMock()
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -684,7 +684,7 @@ class TestBackgroundSchedulerJobExecution:
         central.hub_coordinator.fetch_sysvar_data = AsyncMock()
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -767,7 +767,7 @@ class TestSchedulerLoopExecution:
             executions.append("executed")
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -804,7 +804,7 @@ class TestSchedulerLoopExecution:
         central.config.enable_device_firmware_check = True
         central.state = CentralState.INITIALIZING
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         BackgroundScheduler(
             central_info=central,
@@ -835,7 +835,7 @@ class TestSchedulerLoopExecution:
         central.config.enable_device_firmware_check = True
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -879,7 +879,7 @@ class TestSchedulerJobFiltering:
         central.poll_clients = []
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -913,7 +913,7 @@ class TestSchedulerJobFiltering:
         central.poll_clients = None
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -946,7 +946,7 @@ class TestSchedulerJobFiltering:
         central.available = False
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -980,7 +980,7 @@ class TestSchedulerJobFiltering:
         central.available = True
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -1015,7 +1015,7 @@ class TestSchedulerJobFiltering:
         central.available = True
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -1049,7 +1049,7 @@ class TestSchedulerJobFiltering:
         central.available = True
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -1084,7 +1084,7 @@ class TestSchedulerJobFiltering:
         central.available = True
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -1122,7 +1122,7 @@ class TestSchedulerFirmwareChecks:
         central.refresh_firmware_data = AsyncMock()
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -1155,7 +1155,7 @@ class TestSchedulerFirmwareChecks:
         central.refresh_firmware_data_by_state = AsyncMock()
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -1188,7 +1188,7 @@ class TestSchedulerFirmwareChecks:
         central.refresh_firmware_data_by_state = AsyncMock()
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -1303,7 +1303,7 @@ class TestSchedulerErrorRecovery:
         central.set_last_event_seen_for_interface = MagicMock()
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = False
+        central.connection_state.has_json_issue = False
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -1358,7 +1358,7 @@ class TestSchedulerConnectionIssueSleep:
         central.available = False
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = True  # Connection issue active
+        central.connection_state.has_json_issue = True  # Connection issue active
 
         scheduler = BackgroundScheduler(
             central_info=central,
@@ -1413,7 +1413,7 @@ class TestSchedulerConnectionIssueSleep:
         central.available = False
 
         central.connection_state = MagicMock()
-        central.connection_state.is_any_issue = True
+        central.connection_state.has_json_issue = True
 
         scheduler = BackgroundScheduler(
             central_info=central,

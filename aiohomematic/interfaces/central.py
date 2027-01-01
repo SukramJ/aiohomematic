@@ -299,7 +299,7 @@ class CentralInfoProtocol(Protocol):
     @property
     @abstractmethod
     def available(self) -> bool:
-        """Check if central is available."""
+        """Check if the backend is available: its primary client, which serves the hub data."""
 
     @property
     @abstractmethod

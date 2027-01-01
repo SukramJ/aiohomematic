@@ -310,7 +310,7 @@ class CacheCoordinator(SessionRecorderProviderProtocol, CacheProviderForMetricsP
             await self.clear_all()
             return False
 
-        # Check for version mismatch - clear BOTH caches if either has version mismatch
+        # Check for version mismatch (older or newer) - clear BOTH caches if either has one
         if DataOperationResult.VERSION_MISMATCH in (device_result, paramset_result):
             _LOGGER.info(  # i18n-log: ignore
                 "LOAD_ALL: Schema version mismatch detected for %s. Clearing both caches for rebuild",
@@ -333,6 +333,23 @@ class CacheCoordinator(SessionRecorderProviderProtocol, CacheProviderForMetricsP
 
         """
         await self._data_cache.load(interface=interface)
+
+    def remove_device_descriptions(self, *, interface_id: str, device_address: str) -> None:
+        """Remove the descriptions of a device and its channels, no matter if the device was built."""
+        if not self._device_descriptions_registry.has_device_descriptions(interface_id=interface_id):
+            return
+        addresses = tuple(
+            description["ADDRESS"]
+            for description in self._device_descriptions_registry.get_raw_device_descriptions(interface_id=interface_id)
+            if device_address in (description["ADDRESS"], description.get("PARENT"))
+        )
+        if not addresses:
+            return
+        removal_info = _DeviceRemovalAdapter(
+            address=device_address, interface_id=interface_id, channel_addresses=addresses
+        )
+        self._device_descriptions_registry.remove_device(device=removal_info)  # type: ignore[arg-type]
+        self._paramset_descriptions_registry.remove_device(device=removal_info)  # type: ignore[arg-type]
 
     def remove_device_from_caches(self, *, device: DeviceRemovalInfoProtocol) -> None:
         """
@@ -376,10 +393,12 @@ class CacheCoordinator(SessionRecorderProviderProtocol, CacheProviderForMetricsP
             save_paramset_descriptions,
         )
 
-        if save_device_descriptions:
-            await self._device_descriptions_registry.save()
+        # Paramsets first: a device without paramset descriptions would be built without parameters,
+        # paramset descriptions without a device are overwritten when the backend reports the device.
         if save_paramset_descriptions:
             await self._paramset_descriptions_registry.save()
+        if save_device_descriptions:
+            await self._device_descriptions_registry.save()
 
     async def save_if_changed(
         self,
@@ -399,19 +418,20 @@ class CacheCoordinator(SessionRecorderProviderProtocol, CacheProviderForMetricsP
             save_paramset_descriptions: Whether to check and save paramset descriptions
 
         """
-        if save_device_descriptions and self._device_descriptions_registry.has_unsaved_changes:
-            _LOGGER.debug(
-                "SAVE_IF_CHANGED: Saving device descriptions for %s",
-                self._central_info.name,
-            )
-            await self._device_descriptions_registry.save()
-
+        # Paramsets first, see save_all
         if save_paramset_descriptions and self._paramset_descriptions_registry.has_unsaved_changes:
             _LOGGER.debug(
                 "SAVE_IF_CHANGED: Saving paramset descriptions for %s",
                 self._central_info.name,
             )
             await self._paramset_descriptions_registry.save()
+
+        if save_device_descriptions and self._device_descriptions_registry.has_unsaved_changes:
+            _LOGGER.debug(
+                "SAVE_IF_CHANGED: Saving device descriptions for %s",
+                self._central_info.name,
+            )
+            await self._device_descriptions_registry.save()
 
     def set_data_cache_initialization_complete(self) -> None:
         """

@@ -59,9 +59,12 @@ Using delayed save::
 
 import asyncio
 from collections.abc import Awaitable, Callable
+import contextlib
 from functools import partial
+import glob
 import logging
 from pathlib import Path
+import time
 from typing import TYPE_CHECKING, Any, BinaryIO, Final, Protocol, cast, runtime_checkable
 import zipfile
 
@@ -77,6 +80,8 @@ if TYPE_CHECKING:
 _LOGGER: Final = logging.getLogger(__name__)
 
 _ZIP_SUFFIX: Final = ".zip"
+# Seconds after which a temporary file cannot belong to a running write any more.
+_TEMP_FILE_MIN_AGE: Final = 3600
 # Glob endings of the files a storage writes: JSON, ZIP archive, leftover temporary file.
 STORAGE_FILE_SUFFIXES: Final[tuple[str, ...]] = (".json", f".json{_ZIP_SUFFIX}", ".json*.tmp")
 
@@ -444,6 +449,7 @@ class Storage(StorageProtocol):
     def _load_sync(self) -> dict[str, Any] | None:
         """Load data synchronously with ZIP support."""
         file_path = Path(self._file_path)
+        self._remove_leftover_temp_files()
         # Check if file exists, try ZIP variant if not
         if not file_path.exists():
             zip_path = Path(f"{self._file_path}{_ZIP_SUFFIX}")
@@ -470,6 +476,18 @@ class Storage(StorageProtocol):
         # Legacy format or unwrapped data
         return {"data": raw_data, "_version": 1}
 
+    def _remove_leftover_temp_files(self) -> None:
+        """
+        Remove the temporary files of writes that did not end, because the process was killed.
+
+        A young file may belong to a write that is still running, for example of the former
+        central while the integration is reloaded.
+        """
+        with contextlib.suppress(OSError):
+            for temp_path in Path(self._base_directory).glob(f"{glob.escape(self._key)}.json*.tmp"):
+                if time.time() - temp_path.stat().st_mtime > _TEMP_FILE_MIN_AGE:
+                    temp_path.unlink(missing_ok=True)
+
     def _remove_sync(self) -> None:
         """Remove storage file synchronously, also in its ZIP variant, which load() falls back to."""
         for file_path in (Path(self._file_path), Path(f"{self._file_path}{_ZIP_SUFFIX}")):
@@ -484,9 +502,6 @@ class Storage(StorageProtocol):
 
     def _save_sync(self, *, data: dict[str, Any] | list[Any]) -> None:
         """Save data synchronously with atomic write."""
-        # Ensure directory exists
-        Path(self._base_directory).mkdir(mode=0o700, exist_ok=True, parents=True)
-
         # In raw mode, save data directly; otherwise wrap with version metadata
         to_save = data if self._raw_mode else {"_version": self._version, "_key": self._key, "data": data}
 
@@ -507,6 +522,7 @@ class Storage(StorageProtocol):
 
         target_path = Path(f"{self._file_path}{_ZIP_SUFFIX}" if self._as_zip else self._file_path)
         try:
+            Path(self._base_directory).mkdir(mode=0o700, exist_ok=True, parents=True)
             write_file_atomic(path=target_path, write_func=write)
         except OSError as exc:
             raise StorageError(f"Failed to save storage '{self._key}': {exc}") from exc  # i18n-exc: ignore

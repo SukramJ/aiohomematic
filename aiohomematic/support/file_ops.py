@@ -8,6 +8,7 @@ Public API of this module is defined by __all__.
 
 import asyncio
 from collections.abc import Callable
+import contextlib
 import os
 from pathlib import Path
 import re
@@ -46,7 +47,8 @@ def write_file_atomic(*, path: Path, write_func: Callable[[BinaryIO], None]) -> 
 
     The content goes to a new temporary file with a random name next to the target,
     which then takes the place of the target. After a failure the temporary file is
-    removed and an existing target is unchanged.
+    removed and an existing target is unchanged. The content is on the disk before the
+    name changes, so a power cut leaves the old file or the new one.
     """
     temp_path = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
     # O_NOFOLLOW and O_BINARY do not exist on every platform.
@@ -62,10 +64,24 @@ def write_file_atomic(*, path: Path, write_func: Callable[[BinaryIO], None]) -> 
     try:
         with os.fdopen(file_descriptor, "w+b") as file:
             write_func(file)
+            file.flush()
+            os.fsync(file.fileno())
         temp_path.replace(path)
     except BaseException:
         temp_path.unlink(missing_ok=True)
         raise
+    _sync_directory(path=path.parent)
+
+
+def _sync_directory(*, path: Path) -> None:
+    """Write the directory entry of a replaced file to the disk, where the platform can do that."""
+    # A directory cannot be opened on Windows, and some network file systems cannot sync one.
+    with contextlib.suppress(OSError):
+        directory = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
 def delete_file(directory: str, file_name: str) -> None:  # kwonly: disable

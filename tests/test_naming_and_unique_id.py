@@ -116,10 +116,9 @@ class TestUniqueIdPatterns:
         )
         assert uid == f"{central_id}_event_cux2801001_1_press_short"
 
-        # Channel unique_ids stay unscoped - the Go reference scopes CUxD only at
-        # parameter level (GenerateChannelUniqueID namespaces virtual remotes only).
+        # The channel unique_id keys the event groups, so it is scoped as well.
         uid = generate_channel_unique_id(config_provider=central, address="CUX2801001:1")
-        assert uid == "cux2801001_1"
+        assert uid == f"{central_id}_cux2801001_1"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

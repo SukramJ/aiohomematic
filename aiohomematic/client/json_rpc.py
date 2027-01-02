@@ -123,6 +123,7 @@ from aiohomematic.property_decorators import DelegatedProperty
 from aiohomematic.store.persistent import SessionRecorder
 from aiohomematic.store.types import IncidentSeverity, IncidentType
 from aiohomematic.support import (
+    changed_within_seconds,
     cleanup_text_from_html_tags,
     element_matches_key,
     extract_exc_args,
@@ -740,8 +741,7 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
         """Check if session id has been modified within 90 seconds."""
         if self._last_session_id_refresh is None:
             return False
-        delta = datetime.now() - self._last_session_id_refresh
-        return delta.seconds < JSON_SESSION_AGE
+        return changed_within_seconds(last_change=self._last_session_id_refresh, max_age=JSON_SESSION_AGE)
 
     @property
     def _request_url(self) -> str:
@@ -2054,7 +2054,7 @@ class AioJsonRpcAioHttpClient(LogContextMixin, SysvarValueChangeClientProtocol):
         if (
             self._failed_login_attempts > 0
             and self._last_failed_login
-            and (elapsed := (datetime.now() - self._last_failed_login).total_seconds()) < self._current_backoff
+            and 0 <= (elapsed := (datetime.now() - self._last_failed_login).total_seconds()) < self._current_backoff
         ):
             wait_time = self._current_backoff - elapsed
             _LOGGER.warning(

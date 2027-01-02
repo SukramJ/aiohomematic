@@ -352,9 +352,7 @@ class CallbackDataPoint(ABC, CallbackDataPointProtocol, LogContextMixin):
     @property
     def modified_recently(self) -> bool:
         """Return the data point modified within 500 milliseconds."""
-        if self._modified_at == INIT_DATETIME:
-            return False
-        return (datetime.now() - self._modified_at).total_seconds() < 0.5
+        return hms.changed_within_seconds(last_change=self._modified_at, max_age=0.5)
 
     @property
     @abstractmethod
@@ -364,9 +362,7 @@ class CallbackDataPoint(ABC, CallbackDataPointProtocol, LogContextMixin):
     @property
     def published_event_recently(self) -> bool:
         """Return the data point published an event within 500 milliseconds."""
-        if self._published_event_at == INIT_DATETIME:
-            return False
-        return (datetime.now() - self._published_event_at).total_seconds() < 0.5
+        return hms.changed_within_seconds(last_change=self._published_event_at, max_age=0.5)
 
     @property
     def refreshed_at(self) -> datetime:
@@ -378,9 +374,7 @@ class CallbackDataPoint(ABC, CallbackDataPointProtocol, LogContextMixin):
     @property
     def refreshed_recently(self) -> bool:
         """Return the data point refreshed within 500 milliseconds."""
-        if self._refreshed_at == INIT_DATETIME:
-            return False
-        return (datetime.now() - self._refreshed_at).total_seconds() < 0.5
+        return hms.changed_within_seconds(last_change=self._refreshed_at, max_age=0.5)
 
     @property
     def usage(self) -> DataPointUsage:

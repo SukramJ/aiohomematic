@@ -3,13 +3,14 @@
 """Tests for WeekProfileDataPoint."""
 
 from datetime import UTC, datetime
-from typing import cast
+from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 
 from aiohomematic.central.events import DataPointStateChangedEvent
 from aiohomematic.const import DataPointCategory, DataPointUsage, Parameter, ParamsetKey, ScheduleType
+from aiohomematic.exceptions import ClientException, NoConnectionException, ValidationException
 from aiohomematic.model.custom import CustomDpCover, CustomDpRfThermostat, CustomDpSwitch
 from aiohomematic.model.schedule_models import (
     SimpleSchedule,
@@ -1297,3 +1298,140 @@ class TestGetScheduleRelevantChannelGroups:
         # All groups returned (fallback)
         assert 4 in result
         assert len(result) == 1
+
+
+_SWITCH_SCHEDULE: Final = {
+    f"{group_no:02d}_WP_{field}": value
+    for group_no in (1, 2)
+    for field, value in {
+        "FIXED_HOUR": 7,
+        "FIXED_MINUTE": 30,
+        "CONDITION": 0,
+        "ASTRO_TYPE": 0,
+        "ASTRO_OFFSET": 0,
+        "TARGET_CHANNELS": 1,
+        "WEEKDAY": 2,
+        "LEVEL": 1.0,
+    }.items()
+}
+_ENTRY: Final = {"weekdays": ["MONDAY"], "time": "08:00", "target_channels": ["1_1"], "level": 1.0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "address_device_translation",
+        "do_mock_client",
+        "ignore_devices_on_create",
+        "un_ignore_list",
+    ),
+    [
+        ({"VCU2128127", "VCU0000341"}, True, None, None),
+    ],
+)
+class TestScheduleThatCannotBeRead:
+    """A schedule that was not read is neither shown as empty nor cleared by the next save."""
+
+    @pytest.mark.parametrize("error", [ClientException("fault"), NoConnectionException("gone")])
+    async def test_change_during_a_failed_read(
+        self, central_client_factory_with_homegear_client, error: Exception
+    ) -> None:
+        """An entry that was added while the schedule could not be read survives the next save."""
+        central, mock_client, _ = central_client_factory_with_homegear_client
+        data_point = central.device_coordinator.get_device(address="VCU2128127").week_profile_data_point
+        first = {key: value for key, value in _SWITCH_SCHEDULE.items() if key.startswith("01_")}
+        mock_client.get_paramset = AsyncMock(return_value=first)
+        await data_point.get_schedule(force_load=True)
+        mock_client.put_paramset.reset_mock()
+
+        mock_client.get_paramset = AsyncMock(side_effect=error)
+        await data_point.device.on_config_changed()
+        assert list((await data_point.get_schedule())["entries"]) == ["1"]
+        mock_client.get_paramset = AsyncMock(return_value=_SWITCH_SCHEDULE)
+        with pytest.raises(ValidationException):
+            await data_point.set_schedule(schedule_data={"entries": {"1": _ENTRY}})
+        mock_client.put_paramset.assert_not_called()
+
+        # Nothing changed since the last read: the save goes on
+        mock_client.get_paramset = AsyncMock(side_effect=error)
+        await data_point.device.on_config_changed()
+        mock_client.get_paramset = AsyncMock(return_value=_SWITCH_SCHEDULE)
+        await data_point.set_schedule(schedule_data={"entries": {"1": _ENTRY}})
+        assert mock_client.put_paramset.await_args.kwargs["values"]["02_WP_WEEKDAY"] == 0
+
+    async def test_entry_that_cannot_be_converted_is_kept(
+        self, central_client_factory_with_homegear_client, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An entry nobody could see is neither cleared nor overwritten."""
+        central, mock_client, _ = central_client_factory_with_homegear_client
+        data_point = central.device_coordinator.get_device(address="VCU2128127").week_profile_data_point
+        mock_client.get_paramset = AsyncMock(return_value=_SWITCH_SCHEDULE | {"02_WP_FIXED_HOUR": 31})
+        schedule = await data_point.get_schedule(force_load=True)
+        assert list(schedule["entries"]) == ["1"]
+        assert "2" in caplog.text
+
+        await data_point.set_schedule(schedule_data={"entries": {"1": _ENTRY}})
+        values = mock_client.put_paramset.await_args.kwargs["values"]
+        assert not [key for key in values if key.startswith("02_")]
+        assert values["03_WP_WEEKDAY"] == 0
+
+        mock_client.put_paramset.reset_mock()
+        with pytest.raises(ValidationException):
+            await data_point.set_schedule(schedule_data={"entries": {"1": _ENTRY, "2": _ENTRY}})
+        mock_client.put_paramset.assert_not_called()
+
+    async def test_entry_without_weekdays_is_kept(self, central_client_factory_with_homegear_client) -> None:
+        """An answer that lacks the weekdays of a group does not say that the group is unused."""
+        central, mock_client, _ = central_client_factory_with_homegear_client
+        data_point = central.device_coordinator.get_device(address="VCU2128127").week_profile_data_point
+        answer = {key: value for key, value in _SWITCH_SCHEDULE.items() if key != "02_WP_WEEKDAY"}
+        mock_client.get_paramset = AsyncMock(return_value=answer)
+        await data_point.get_schedule(force_load=True)
+        await data_point.set_schedule(schedule_data={"entries": {"1": _ENTRY}})
+        assert "02_WP_WEEKDAY" not in mock_client.put_paramset.await_args.kwargs["values"]
+
+    async def test_failed_read_is_reported(self, central_client_factory_with_homegear_client) -> None:
+        """A forced read that fails raises, also for a climate schedule. The former schedule stays."""
+        central, mock_client, _ = central_client_factory_with_homegear_client
+        for address in ("VCU2128127", "VCU0000341"):
+            data_point = central.device_coordinator.get_device(address=address).week_profile_data_point
+            former = data_point.schedule
+            with patch.object(mock_client, "get_paramset", AsyncMock(side_effect=ClientException("fault"))):
+                with pytest.raises(ValidationException):
+                    await data_point.get_schedule(force_load=True)
+                # The reload after a change of the configuration goes on
+                await data_point.device.on_config_changed()
+            assert data_point.schedule == former
+
+    async def test_group_beyond_the_supported_ones(self, central_client_factory_with_homegear_client) -> None:
+        """A device can have more than 24 groups. The others are shown and saved, this one stays."""
+        central, mock_client, _ = central_client_factory_with_homegear_client
+        data_point = central.device_coordinator.get_device(address="VCU2128127").week_profile_data_point
+        beyond = {key.replace("02_", "30_"): value for key, value in _SWITCH_SCHEDULE.items() if key.startswith("02_")}
+        mock_client.get_paramset = AsyncMock(return_value=_SWITCH_SCHEDULE | beyond)
+        assert list((await data_point.get_schedule(force_load=True))["entries"]) == ["1", "2"]
+        await data_point.set_schedule(schedule_data={"entries": {"1": _ENTRY}})
+        values = mock_client.put_paramset.await_args.kwargs["values"]
+        assert not [key for key in values if key.startswith("30_")]
+        assert values["02_WP_WEEKDAY"] == 0
+
+    async def test_save_before_the_first_read(self, central_client_factory_with_homegear_client) -> None:
+        """Without a schedule that was read, nothing is written before the CCU's one is known."""
+        central, mock_client, _ = central_client_factory_with_homegear_client
+        data_point = central.device_coordinator.get_device(address="VCU2128127").week_profile_data_point
+        mock_client.put_paramset.reset_mock()
+        mock_client.get_paramset = AsyncMock(side_effect=ClientException("fault"))
+        with pytest.raises(ValidationException):
+            await data_point.get_schedule()
+        with pytest.raises(ValidationException):
+            await data_point.set_schedule(schedule_data={"entries": {"1": _ENTRY}})
+
+        # Now it can be read, and holds entries the caller did not know, one with the same number
+        mock_client.get_paramset = AsyncMock(return_value=_SWITCH_SCHEDULE)
+        with pytest.raises(ValidationException):
+            await data_point.set_schedule(schedule_data={"entries": {"1": _ENTRY, "2": _ENTRY}})
+        mock_client.put_paramset.assert_not_called()
+        assert data_point.value == 2
+
+        await data_point.set_schedule(schedule_data={"entries": {"1": _ENTRY}})
+        assert mock_client.put_paramset.await_args.kwargs["values"]["02_WP_WEEKDAY"] == 0

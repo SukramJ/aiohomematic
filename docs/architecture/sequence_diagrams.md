@@ -408,6 +408,7 @@ stateDiagram-v2
   FAILED --> INITIALIZING: retry init
   FAILED --> CONNECTING: retry connect
   FAILED --> RECONNECTING: recovery retry
+  FAILED --> STOPPING: stop()
 
   STOPPING --> STOPPED: cleanup complete
 
@@ -455,6 +456,7 @@ unsubscribe = central.event_bus.subscribe(
 - State changes are logged for debugging and can trigger optional callbacks.
 - The DISCONNECTED state allows idempotent deinitialize calls (self-transition).
 - FAILED state provides recovery paths back to INITIALIZING, CONNECTING, or RECONNECTING.
+- STOPPING can be entered from every state except STOPPED: a central can be stopped at any time.
 - Callback signature uses keyword-only arguments (`*, old_state, new_state`) for type safety.
 
 ---

@@ -70,6 +70,7 @@ class BasePersistentCache(ABC):
     __slots__ = (
         "_config_provider",
         "_content",
+        "_is_loaded",
         "_last_hash_saved",
         "_storage",
         "last_save_triggered",
@@ -92,6 +93,7 @@ class BasePersistentCache(ABC):
         self._storage: Final = storage
         self._config_provider: Final = config_provider
         self._content: dict[str, Any] = self._create_empty_content()
+        self._is_loaded: bool = False
         self._last_hash_saved: str = ""
         self.last_save_triggered: datetime = INIT_DATETIME
 
@@ -102,7 +104,8 @@ class BasePersistentCache(ABC):
         """Determine if save operation should proceed."""
         self.last_save_triggered = datetime.now()
         use_caches = self._config_provider.config.use_caches
-        has_changes = self.has_unsaved_changes
+        # A central that stops before it has loaded its caches must not empty the files
+        has_changes = self.has_unsaved_changes and (self._is_loaded or self._content != self._create_empty_content())
         _LOGGER.debug(
             "CACHE_SHOULD_SAVE: %s - use_caches=%s, has_unsaved_changes=%s, result=%s",
             self.storage_key,
@@ -124,7 +127,11 @@ class BasePersistentCache(ABC):
 
     async def clear(self) -> None:
         """Remove storage and clear content."""
-        await self._storage.remove()
+        try:
+            await self._storage.remove()
+        except OSError:
+            # The next save replaces the file. An unusable file must not prevent the start.
+            _LOGGER.exception("CACHE: Failed to remove %s", self.storage_key)  # i18n-log: ignore
         self._clear_content()
 
     async def flush(self) -> None:
@@ -137,8 +144,8 @@ class BasePersistentCache(ABC):
 
         After loading, calls _process_loaded_content to rebuild any
         derived structures or indexes. If the loaded schema version is
-        older than the current SCHEMA_VERSION, VERSION_MISMATCH is returned
-        to signal that the cache should be rebuilt.
+        newer than the current SCHEMA_VERSION, or older without a migration,
+        VERSION_MISMATCH is returned to signal that the cache should be rebuilt.
 
         Stored data that cannot be processed is a failed load, never an exception:
         the content is empty then and LOAD_FAIL is returned.
@@ -147,23 +154,10 @@ class BasePersistentCache(ABC):
             DataOperationResult indicating success/skip/failure/version_mismatch.
 
         """
-        _LOGGER.debug("CACHE_LOAD: Starting load for %s", self.storage_key)
-        try:
-            data = await self._storage.load()
-        except Exception:
-            _LOGGER.exception("CACHE: Failed to load %s", self.storage_key)  # i18n-log: ignore
-            return DataOperationResult.LOAD_FAIL
-
-        if data is None:
-            _LOGGER.debug("CACHE_LOAD: No data found for %s", self.storage_key)
-            return DataOperationResult.NO_LOAD
-
-        try:
-            return await self._load_data(data=data)
-        except Exception:
-            _LOGGER.exception("CACHE: Failed to process the content of %s", self.storage_key)  # i18n-log: ignore
-            self._clear_content()
-            return DataOperationResult.LOAD_FAIL
+        result = await self._load()
+        # Not before: a cancelled load knows nothing about the file, and a save must not replace it
+        self._is_loaded = True
+        return result
 
     async def save(self) -> DataOperationResult:
         """
@@ -182,6 +176,9 @@ class BasePersistentCache(ABC):
 
         # Add schema version before saving
         save_data = {"_schema_version": self.SCHEMA_VERSION, **self._content}
+        # Taken before the write: the content may change while the file is written, and that
+        # change still has to be saved.
+        saved_hash = self.content_hash
 
         try:
             _LOGGER.debug(
@@ -191,7 +188,7 @@ class BasePersistentCache(ABC):
                 {k: len(v) if isinstance(v, (list, dict)) else "?" for k, v in self._content.items()},
             )
             await self._storage.save(data=save_data)
-            self._last_hash_saved = self.content_hash
+            self._last_hash_saved = saved_hash
             _LOGGER.debug("CACHE_SAVE: Successfully saved %s", self.storage_key)
         except Exception:
             _LOGGER.exception("CACHE: Failed to save %s", self.storage_key)  # i18n-log: ignore
@@ -214,7 +211,7 @@ class BasePersistentCache(ABC):
             return
 
         await self._storage.delay_save(
-            data_func=lambda: self._content,
+            data_func=lambda: {"_schema_version": self.SCHEMA_VERSION, **self._content},
             delay=delay,
         )
 
@@ -236,12 +233,42 @@ class BasePersistentCache(ABC):
 
         """
 
+    async def _load(self) -> DataOperationResult:
+        """Read the file and take its content over."""
+        _LOGGER.debug("CACHE_LOAD: Starting load for %s", self.storage_key)
+        try:
+            data = await self._storage.load()
+        except Exception:
+            _LOGGER.exception("CACHE: Failed to load %s", self.storage_key)  # i18n-log: ignore
+            return DataOperationResult.LOAD_FAIL
+
+        if data is None:
+            _LOGGER.debug("CACHE_LOAD: No data found for %s", self.storage_key)
+            return DataOperationResult.NO_LOAD
+
+        try:
+            return await self._load_data(data=data)
+        except Exception:
+            _LOGGER.exception("CACHE: Failed to process the content of %s", self.storage_key)  # i18n-log: ignore
+            self._clear_content()
+            return DataOperationResult.LOAD_FAIL
+
     async def _load_data(self, *, data: dict[str, Any]) -> DataOperationResult:
         """Check the version of the loaded data, migrate it if needed and take it over."""
         _LOGGER.debug("CACHE_LOAD: Loaded data for %s (keys: %s)", self.storage_key, list(data.keys()))
 
+        # A file of a newer release, after a way back to this one: its format is not known here
+        if (loaded_version := data.get("_schema_version", 1)) > self.SCHEMA_VERSION:
+            _LOGGER.warning(  # i18n-log: ignore
+                "CACHE_LOAD: %s was written by a newer release (schema %s, supported %s), discarding it",
+                self.storage_key,
+                loaded_version,
+                self.SCHEMA_VERSION,
+            )
+            return DataOperationResult.VERSION_MISMATCH
+
         # Check schema version - if outdated, attempt migration before falling back to cache clear
-        if (loaded_version := data.get("_schema_version", 1)) < self.SCHEMA_VERSION:
+        if loaded_version < self.SCHEMA_VERSION:
             _LOGGER.info(  # i18n-log: ignore
                 "CACHE_LOAD: Schema outdated for %s (loaded=%s, current=%s), attempting migration",
                 self.storage_key,

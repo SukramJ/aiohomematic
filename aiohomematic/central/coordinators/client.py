@@ -15,13 +15,21 @@ The ClientCoordinator provides:
 """
 
 import asyncio
+from collections.abc import Set as AbstractSet
 import logging
 from typing import Final
 
 from aiohomematic import client as hmcl, i18n
 from aiohomematic.central.events.internal import HealthRecordedEvent
 from aiohomematic.client._rpc_errors import exception_to_failure_reason
-from aiohomematic.const import PRIMARY_CLIENT_CANDIDATE_INTERFACES, FailureReason, Interface, ProxyInitState
+from aiohomematic.const import (
+    PRIMARY_CLIENT_CANDIDATE_INTERFACES,
+    STOP_SIGN_OFF_TIMEOUT,
+    ClientState,
+    FailureReason,
+    Interface,
+    ProxyInitState,
+)
 from aiohomematic.exceptions import AioHomematicException, AuthFailure, BaseHomematicException
 from aiohomematic.interfaces import (
     CentralInfoProtocol,
@@ -52,6 +60,8 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
         "_config_provider",
         "_coordinator_provider",
         "_event_bus_provider",
+        "_finish_start_lock",
+        "_finished_interface_ids",
         "_health_tracker",
         "_last_failure_interface_id",
         "_last_failure_reason",
@@ -96,6 +106,9 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
         # {interface_id, client}
         self._clients: Final[dict[str, ClientProtocol]] = {}
         self._clients_started: bool = False
+        self._finish_start_lock: Final = asyncio.Lock()
+        # Interfaces whose devices are built. The state of the client does not tell: a reconnect changes it, too.
+        self._finished_interface_ids: Final[set[str]] = set()
         self._primary_client: ClientProtocol | None = None
 
         # Track last failure for propagation to central state machine
@@ -121,8 +134,15 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
 
     @property
     def available(self) -> bool:
-        """Return if all clients are available."""
-        return all(client.available for client in self._clients.values())
+        """
+        Return if the backend is available.
+
+        The hub data come from the primary client. Another interface that is down only concerns
+        its own devices. Without a primary client all clients have to be available.
+        """
+        if (primary_client := self.primary_client) is not None:
+            return primary_client.available
+        return bool(self._clients) and all(client.available for client in self._clients.values())
 
     @property
     def clients(self) -> tuple[ClientProtocol, ...]:
@@ -150,6 +170,15 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
         return all(client.is_callback_alive() for client in self._clients.values())
 
     @property
+    def missing_interface_ids(self) -> tuple[str, ...]:
+        """Return the enabled interfaces whose start is not finished, e.g. because they could not be reached."""
+        return tuple(
+            config.interface_id
+            for config in self._config_provider.config.enabled_interface_configs
+            if config.interface_id not in self._clients or config.interface_id not in self._finished_interface_ids
+        )
+
+    @property
     def poll_clients(self) -> tuple[ClientProtocol, ...]:
         """Return clients that need to poll data."""
         return tuple(client for client in self._clients.values() if not client.capabilities.push_updates)
@@ -162,6 +191,62 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
         if client := self._get_primary_client():
             self._primary_client = client
         return self._primary_client
+
+    async def finish_start(self) -> bool:
+        """
+        Do what has to follow the creation of a client.
+
+        Called by the start, and again when an interface joins later or a former attempt got no
+        answer: everything in here is either repeatable or skipped once it is done.
+
+        Returns
+        -------
+            True if the existing clients are initialized, False if the backend did not answer
+
+        """
+        async with self._finish_start_lock:
+            new_interface_ids = self._clients.keys() - self._finished_interface_ids
+            if self._clients_started and not new_interface_ids:
+                return True
+
+            if primary_client := self.primary_client:
+                self._health_tracker.set_primary_interface(interface=primary_client.interface)
+                _LOGGER.debug(
+                    "FINISH_START: Set primary interface to %s on health tracker",
+                    primary_client.interface,
+                )
+
+            # Names and values, before the backend reports devices
+            try:
+                await self._coordinator_provider.cache_coordinator.load_all()
+            except AuthFailure:
+                raise
+            except BaseHomematicException as bhexc:
+                self._last_failure_reason = exception_to_failure_reason(exc=bhexc)
+                _LOGGER.warning(  # i18n-log: ignore
+                    "FINISH_START: No data from the backend of %s, trying again later: %s",
+                    self._central_info.name,
+                    extract_exc_args(exc=bhexc),
+                )
+                return False
+
+            # Initialize clients (sets them to CONNECTED state)
+            await self._init_clients(interface_ids=new_interface_ids)
+
+            # Create devices from cache BEFORE hub init - required for sysvar-to-channel association
+            await self._coordinator_provider.device_coordinator.check_and_create_devices_from_cache()
+
+            # Enable cache expiration now that device creation is complete.
+            # During device creation, cache expiration was disabled to prevent getValue
+            # calls when device creation takes longer than MAX_CACHE_AGE (15 seconds).
+            self._coordinator_provider.cache_coordinator.set_data_cache_initialization_complete()
+
+            # Initialize hub (requires connected clients and devices to fetch programs/sysvars)
+            await self._coordinator_provider.hub_coordinator.init_hub()
+
+            self._finished_interface_ids.update(new_interface_ids & self._clients.keys())
+            self._clients_started = True
+            return True
 
     def get_client(self, *, interface_id: str | None = None, interface: Interface | None = None) -> ClientProtocol:
         """
@@ -241,13 +326,39 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
                 )
             )
 
-    async def start_clients(self) -> bool:
+    async def start_client(self, *, interface_id: str) -> bool:
         """
-        Start all clients.
+        Start the client of an interface that could not be reached before.
 
         Returns
         -------
-            True if all clients started successfully, False otherwise
+            True if the client exists and is available
+
+        """
+        if interface_id not in self._clients:
+            interface_config = next(
+                (
+                    config
+                    for config in self._config_provider.config.enabled_interface_configs
+                    if config.interface_id == interface_id
+                ),
+                None,
+            )
+            if interface_config is None or not await self._create_client(interface_config=interface_config):
+                return False
+        await self.finish_start()
+        return (client := self._clients.get(interface_id)) is not None and client.available
+
+    async def start_clients(self) -> bool:
+        """
+        Start the clients of all interfaces that can be reached.
+
+        An interface that cannot be reached does not keep the others from working. It is left to
+        the connection recovery, which calls start_client.
+
+        Returns
+        -------
+            True if clients were started, False otherwise
 
         """
         # Clear previous failure info before attempting to start
@@ -256,57 +367,53 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
 
         if not await self._create_clients():
             return False
+        return await self.finish_start()
 
-        # Set primary interface on health tracker after all clients are created
-        if primary_client := self.primary_client:
-            self._health_tracker.set_primary_interface(interface=primary_client.interface)
-            _LOGGER.debug(
-                "START_CLIENTS: Set primary interface to %s on health tracker",
-                primary_client.interface,
-            )
+    async def stop_clients(self, *, sign_off: bool = True) -> None:
+        """
+        Stop all clients.
 
-        # Load caches after clients are created
-        await self._coordinator_provider.cache_coordinator.load_all()
+        The backend gets a limited time to confirm the de-initialization. What belongs to this
+        process is released in any case.
 
-        # Initialize clients (sets them to CONNECTED state)
-        await self._init_clients()
+        Args:
+        ----
+            sign_off: False to only release what belongs to this process
 
-        # Create devices from cache BEFORE hub init - required for sysvar-to-channel association
-        await self._coordinator_provider.device_coordinator.check_and_create_devices_from_cache()
-
-        # Enable cache expiration now that device creation is complete.
-        # During device creation, cache expiration was disabled to prevent getValue
-        # calls when device creation takes longer than MAX_CACHE_AGE (15 seconds).
-        self._coordinator_provider.cache_coordinator.set_data_cache_initialization_complete()
-
-        # Initialize hub (requires connected clients and devices to fetch programs/sysvars)
-        await self._coordinator_provider.hub_coordinator.init_hub()
-
-        self._clients_started = True
-        return True
-
-    async def stop_clients(self) -> None:
-        """Stop all clients."""
+        """
         _LOGGER.debug("STOP_CLIENTS: Stopping clients for %s", self._central_info.name)
 
         # Unsubscribe from health record events
         self._unsubscribe_health_record()
         _LOGGER.debug("STOP_CLIENTS: Unsubscribed from health record events")
 
-        await self._de_init_clients()
+        try:
+            if sign_off:
+                async with asyncio.timeout(STOP_SIGN_OFF_TIMEOUT):
+                    await self._de_init_clients()
+        except TimeoutError:
+            _LOGGER.warning(  # i18n-log: ignore
+                "STOP_CLIENTS: No answer to the de-initialization from the backend of %s", self._central_info.name
+            )
+        finally:
+            clients = tuple(self._clients.values())
+            # Unregister clients from health tracker before stopping
+            for client in clients:
+                self._health_tracker.unregister_client(interface_id=client.interface_id)
+                _LOGGER.debug("STOP_CLIENTS: Unregistered client %s from health tracker", client.interface_id)
 
-        # Unregister clients from health tracker before stopping
-        for client in self._clients.values():
-            self._health_tracker.unregister_client(interface_id=client.interface_id)
-            _LOGGER.debug("STOP_CLIENTS: Unregistered client %s from health tracker", client.interface_id)
+            results = await asyncio.gather(*(client.stop() for client in clients), return_exceptions=True)
+            for client, result in zip(clients, results, strict=True):
+                if isinstance(result, Exception):
+                    _LOGGER.error(  # i18n-log: ignore
+                        "STOP_CLIENTS: Stopping %s failed: %s", client.interface_id, extract_exc_args(exc=result)
+                    )
 
-        for client in self._clients.values():
-            _LOGGER.debug("STOP_CLIENTS: Stopping %s", client.interface_id)
-            await client.stop()
-
-        _LOGGER.debug("STOP_CLIENTS: Clearing existing clients.")
-        self._clients.clear()
-        self._clients_started = False
+            _LOGGER.debug("STOP_CLIENTS: Clearing existing clients.")
+            self._clients.clear()
+            self._finished_interface_ids.clear()
+            self._clients_started = False
+            self._primary_client = None
 
     def _calculate_startup_retry_delay(self, *, attempt: int) -> float:
         """
@@ -444,7 +551,7 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
 
         Returns
         -------
-            True if all clients were created successfully, False otherwise
+            True if at least one client was created, False otherwise
 
         """
         if len(self._clients) > 0:
@@ -497,7 +604,8 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
             if interface_config.interface not in PRIMARY_CLIENT_CANDIDATE_INTERFACES:
                 if (
                     self.primary_client is not None
-                    and interface_config.interface not in self.primary_client.system_information.available_interfaces
+                    and (available_interfaces := self.primary_client.system_information.available_interfaces)
+                    and interface_config.interface not in available_interfaces
                 ):
                     _LOGGER.error(
                         i18n.tr(
@@ -520,7 +628,8 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
                     total=len(self._config_provider.config.enabled_interface_configs),
                 )
             )
-            return False
+            if not self._clients:
+                return False
 
         if self.primary_client is None:
             _LOGGER.warning(
@@ -541,9 +650,15 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
             if await client.deinit_proxy():
                 _LOGGER.debug("DE_INIT_CLIENTS: Proxy de-initialized: %s", name)
 
-        await asyncio.gather(
-            *(_deinit_single_client(name=name, client=client) for name, client in self._clients.items())
+        clients = tuple(self._clients.items())
+        results = await asyncio.gather(
+            *(_deinit_single_client(name=name, client=client) for name, client in clients), return_exceptions=True
         )
+        for (name, _), result in zip(clients, results, strict=True):
+            if isinstance(result, Exception):
+                _LOGGER.error(  # i18n-log: ignore
+                    "DE_INIT_CLIENTS: De-initializing %s failed: %s", name, extract_exc_args(exc=result)
+                )
 
     def _get_primary_client(self) -> ClientProtocol | None:
         """
@@ -566,21 +681,36 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
                 return client
         return candidates[0] if candidates else None
 
-    async def _init_clients(self) -> None:
-        """Initialize all clients."""
-        # First pass: remove unavailable interfaces (must be sequential - modifies dict)
-        for client in self._clients.copy().values():
-            if client.interface not in self._system_info_provider.system_information.available_interfaces:
+    async def _init_clients(self, *, interface_ids: AbstractSet[str]) -> None:
+        """Initialize the clients of these interfaces."""
+        # First pass: remove unavailable interfaces (must be sequential - modifies dict).
+        # Only the primary client knows the interfaces. Without it the list is empty, which says nothing
+        # about the others. They are checked when it joins, so this pass concerns all clients.
+        available_interfaces = self._system_info_provider.system_information.available_interfaces
+        for client in self.clients if available_interfaces else ():
+            if client.interface not in available_interfaces:
                 _LOGGER.debug(
                     "INIT_CLIENTS failed: Interface: %s is not available for the backend %s",
                     client.interface,
                     self._central_info.name,
                 )
                 del self._clients[client.interface_id]
+                # Nothing to wait for, as opposed to an interface that cannot be reached
+                for interface_config in self._config_provider.config.enabled_interface_configs:
+                    if interface_config.interface_id == client.interface_id:
+                        interface_config.disable()
+                self._health_tracker.unregister_client(interface_id=client.interface_id)
+                await client.stop()
+        # A client that a reconnect has connected in the meantime is registered already
+        clients = tuple(
+            client
+            for client in self._clients.values()
+            if client.interface_id in interface_ids and client.state == ClientState.INITIALIZED
+        )
 
         # Second pass: drop registrations a previous process left behind. All interfaces use the
         # same callback URL, so this ends before the first of them registers.
-        await asyncio.gather(*(client.release_callback_url() for client in self._clients.values()))
+        await asyncio.gather(*(client.release_callback_url() for client in clients))
 
         # Third pass: initialize proxies in parallel (each interface is independent)
         async def _init_single_client(client: ClientProtocol) -> None:
@@ -589,7 +719,7 @@ class ClientCoordinator(ClientCoordinationProtocol, ClientProviderProtocol):
                     "INIT_CLIENTS: client %s initialized for %s", client.interface_id, self._central_info.name
                 )
 
-        await asyncio.gather(*(_init_single_client(client=client) for client in self._clients.values()))
+        await asyncio.gather(*(_init_single_client(client=client) for client in clients))
 
     def _on_health_record_event(self, *, event: HealthRecordedEvent) -> None:
         """

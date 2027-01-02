@@ -930,6 +930,10 @@ class Device(DeviceProtocol, LogContextMixin):
         """Remove data points from collections and central."""
         for channel in self._channels.values():
             channel.remove()
+        # The data points of the device itself: nothing else ends their subscriptions.
+        for data_point in (self._update_data_point, *self.week_profile_data_points, *self._schedule_channel_switches):
+            if data_point is not None:
+                data_point.publish_device_removed_event()
 
     @inspector
     async def remove_central_links(self) -> None:
@@ -1635,6 +1639,7 @@ class Channel(ChannelProtocol, LogContextMixin):
 
         # Remove from collections
         if isinstance(data_point, BaseParameterDataPointProtocol):
+            self._device.event_subscription_manager.remove_data_point_subscription(data_point=data_point)
             self._state_path_to_dpk.pop(data_point.state_path, None)
         if isinstance(data_point, CalculatedDataPointProtocol):
             self._calculated_data_points.pop(data_point.dpk, None)

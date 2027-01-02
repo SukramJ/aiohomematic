@@ -10,7 +10,6 @@ from collections.abc import Mapping
 from datetime import datetime
 import logging
 from typing import Any, ClassVar, Final, Unpack, override
-import weakref
 
 from aiohomematic import ccu_translations
 from aiohomematic.central.events import DataPointStateChangedEvent
@@ -36,14 +35,6 @@ from aiohomematic.support.address import get_channel_address
 from aiohomematic.type_aliases import UnsubscribeCallback
 
 _LOGGER: Final = logging.getLogger(__name__)
-
-
-def _cleanup_callbacks(callbacks: list[UnsubscribeCallback]) -> None:  # kwonly: disable
-    """Clean up subscription callbacks (invoked by weakref.finalize)."""
-    for unreg in callbacks:
-        if unreg is not None:
-            unreg()
-    callbacks.clear()
 
 
 class CustomDataPoint(BaseDataPoint, CustomDataPointProtocol):
@@ -95,7 +86,6 @@ class CustomDataPoint(BaseDataPoint, CustomDataPointProtocol):
         self._post_init()
         if self.usage == DataPointUsage.CDP_PRIMARY and self._can_own_week_profile:
             self._device.init_week_profile(data_point=self)
-        weakref.finalize(self, _cleanup_callbacks, self._unsubscribe_callbacks)
 
     allow_undefined_generic_data_points: Final = DelegatedProperty[bool](path="_allow_undefined_generic_data_points")
     channel_group: Final = DelegatedProperty[RebasedChannelGroupConfig](path="_channel_group")

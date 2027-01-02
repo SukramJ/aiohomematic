@@ -205,6 +205,8 @@ Below are end-to-end examples showing inputs (model, addresses, CCU names, chann
   - generate_unique_id → `ccu-main_program_state`
 - Input: virtual remote address `BidCos-RF:1`, central_id `ccu-main`
   - generate_channel_unique_id → `ccu-main_bidcos_rf_1`
+- Input: CUxD address `CUX2801001:1`, central_id `ccu-main`
+  - generate_channel_unique_id → `ccu-main_cux2801001_1`
 
 ## Where to find the code
 

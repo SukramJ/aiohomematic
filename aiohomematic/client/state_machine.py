@@ -44,17 +44,18 @@ _LOGGER: Final = logging.getLogger(__name__)
 #   STOPPED ◄── STOPPING ◄─────────────────────────(from CONNECTED/DISCONNECTED/RECONNECTING)
 #
 #   Note: INITIALIZED → DISCONNECTED allows recovery reset when connection was never established
+#   Note: STOPPING is allowed from every state, a shutdown must not depend on the connection
 #
 _VALID_TRANSITIONS: Final[dict[ClientState, frozenset[ClientState]]] = {
     # Initial state after client creation - can only begin initialization
-    ClientState.CREATED: frozenset({ClientState.INITIALIZING}),
+    ClientState.CREATED: frozenset({ClientState.INITIALIZING, ClientState.STOPPING}),
     # During initialization (loading metadata, etc.) - succeeds or fails
-    ClientState.INITIALIZING: frozenset({ClientState.INITIALIZED, ClientState.FAILED}),
+    ClientState.INITIALIZING: frozenset({ClientState.INITIALIZED, ClientState.FAILED, ClientState.STOPPING}),
     # Initialization complete - ready to establish connection
     # DISCONNECTED allows reset for recovery when connection was never established
-    ClientState.INITIALIZED: frozenset({ClientState.CONNECTING, ClientState.DISCONNECTED}),
+    ClientState.INITIALIZED: frozenset({ClientState.CONNECTING, ClientState.DISCONNECTED, ClientState.STOPPING}),
     # Attempting to connect to backend - succeeds or fails
-    ClientState.CONNECTING: frozenset({ClientState.CONNECTED, ClientState.FAILED}),
+    ClientState.CONNECTING: frozenset({ClientState.CONNECTED, ClientState.FAILED, ClientState.STOPPING}),
     # Fully connected and operational
     ClientState.CONNECTED: frozenset(
         {
@@ -79,6 +80,7 @@ _VALID_TRANSITIONS: Final[dict[ClientState, frozenset[ClientState]]] = {
             ClientState.DISCONNECTED,  # Reconnection abandoned
             ClientState.FAILED,  # Reconnection failed permanently
             ClientState.CONNECTING,  # Retry connection establishment
+            ClientState.STOPPING,  # Graceful shutdown requested
         }
     ),
     # Graceful shutdown in progress - one-way to STOPPED
@@ -92,6 +94,7 @@ _VALID_TRANSITIONS: Final[dict[ClientState, frozenset[ClientState]]] = {
             ClientState.CONNECTING,  # Retry connection
             ClientState.RECONNECTING,  # Automatic reconnection attempt
             ClientState.DISCONNECTED,  # Graceful shutdown via deinit_proxy
+            ClientState.STOPPING,  # Graceful shutdown requested
         }
     ),
 }

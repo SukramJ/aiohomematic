@@ -188,13 +188,18 @@ def get_tls_context(*, verify_tls: bool) -> ssl.SSLContext:
     return _DEFAULT_SSL_CONTEXT if verify_tls else _DEFAULT_NO_VERIFY_SSL_CONTEXT
 
 
-def changed_within_seconds(*, last_change: datetime, max_age: int = MAX_CACHE_AGE) -> bool:
-    """DataPoint has been modified within X seconds."""
+def changed_within_seconds(*, last_change: datetime, max_age: float = MAX_CACHE_AGE) -> bool:
+    """
+    Return if the change is less than X seconds old.
+
+    A change in the future is none: the clock was set back since, by an hour at the end of the
+    daylight saving time. Everything would count as recent for that long.
+    """
     if last_change == INIT_DATETIME:
         return False
     # total_seconds(), not seconds: the latter drops whole days, so a change from
     # exactly 24 h ago would count as recent.
-    return (datetime.now() - last_change).total_seconds() < max_age
+    return 0 <= (datetime.now() - last_change).total_seconds() < max_age
 
 
 def find_free_port() -> int:
@@ -205,12 +210,12 @@ def find_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-async def get_ip_addr(*, host: str, port: int) -> str | None:
-    """Get local_ip from socket using async DNS resolution."""
+async def get_ip_addr(*, host: str, port: int) -> str:
+    """Return the own address used towards the host. Raise AioHomematicException if there is none."""
     loop = asyncio.get_running_loop()
     try:
         # Async DNS resolution instead of blocking socket.gethostbyname()
-        await loop.getaddrinfo(host, port, family=socket.AF_INET)
+        address = (await loop.getaddrinfo(host, port, family=socket.AF_INET))[0][4]
     except Exception as exc:
         raise AioHomematicException(
             i18n.tr(
@@ -220,12 +225,22 @@ async def get_ip_addr(*, host: str, port: int) -> str | None:
                 reason=extract_exc_args(exc=exc),
             )
         ) from exc
-    # UDP socket operations are non-blocking (just sets destination)
-    tmp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    tmp_socket.settimeout(TIMEOUT)
-    tmp_socket.connect((host, port))
-    local_ip = str(tmp_socket.getsockname()[0])
-    tmp_socket.close()
+    # UDP socket operations are non-blocking (just sets destination). The resolved address is used,
+    # because a name would be resolved a second time, and that blocks.
+    try:
+        with contextlib.closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as tmp_socket:
+            tmp_socket.settimeout(TIMEOUT)
+            tmp_socket.connect(address)
+            local_ip = str(tmp_socket.getsockname()[0])
+    except OSError as oserr:
+        raise AioHomematicException(
+            i18n.tr(
+                key="exception.support.get_local_ip.resolve_failed",
+                host=host,
+                port=port,
+                reason=extract_exc_args(exc=oserr),
+            )
+        ) from oserr
     _LOGGER.debug("GET_LOCAL_IP: Got local ip: %s", local_ip)
     return local_ip
 

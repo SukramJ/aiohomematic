@@ -241,6 +241,7 @@ class _FakeCacheCoordinator:
         self.data_cache = MagicMock()
         self.parameter_visibility = MagicMock()
         self.paramset_descriptions = MagicMock()
+        self.remove_device_descriptions = MagicMock()
         self.remove_device_from_caches = MagicMock()
         self.save_all = AsyncMock()
 

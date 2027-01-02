@@ -171,8 +171,8 @@ class TestClientCoordinatorBasics:
 
         assert coordinator.available is True
 
-    def test_available_property_false_when_one_unavailable(self) -> None:
-        """Available property should return False when any client is unavailable."""
+    def test_available_property_follows_the_primary_client(self) -> None:
+        """Available property should only return False when no primary candidate is available."""
         central = _FakeCentral()
         coordinator = ClientCoordinator(
             client_factory=central,
@@ -190,6 +190,9 @@ class TestClientCoordinatorBasics:
         coordinator._clients["BidCos-RF"] = client1  # type: ignore[assignment]
         coordinator._clients["HmIP-RF"] = client2  # type: ignore[assignment]
 
+        assert coordinator.available is True
+
+        client1.available = False
         assert coordinator.available is False
 
     def test_client_coordinator_initialization(self) -> None:
@@ -959,7 +962,7 @@ class TestClientCoordinatorEdgeCases:
         client = _FakeClient(interface_id="test-CUXD", interface=Interface.CUXD)
         coordinator._clients["test-CUXD"] = client  # type: ignore[assignment]
 
-        await coordinator._init_clients()
+        await coordinator._init_clients(interface_ids=frozenset({client.interface_id}))
 
         # Client should have been removed because interface not available
         assert "test-CUXD" not in coordinator._clients

@@ -299,7 +299,7 @@ class CentralInfoProtocol(Protocol):
     @property
     @abstractmethod
     def available(self) -> bool:
-        """Check if central is available."""
+        """Check if the backend is available: its primary client, which serves the hub data."""
 
     @property
     @abstractmethod
@@ -734,6 +734,10 @@ class EventSubscriptionManagerProtocol(Protocol):
     @abstractmethod
     def add_data_point_subscription(self, *, data_point: Any) -> None:
         """Add an event subscription for a data point."""
+
+    @abstractmethod
+    def remove_data_point_subscription(self, *, data_point: Any) -> None:
+        """End the event subscriptions of a removed data point."""
 
 
 @runtime_checkable

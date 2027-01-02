@@ -474,8 +474,7 @@ class TestEventCoordinatorClear:
 
             return unsub
 
-        coordinator._data_point_unsubscribes.append(make_unsubscribe("dp"))
-        coordinator._status_unsubscribes.append(make_unsubscribe("status"))
+        coordinator._data_point_unsubscribes[1] = [make_unsubscribe("dp"), make_unsubscribe("status")]
 
         # Clear
         coordinator.clear()
@@ -486,7 +485,6 @@ class TestEventCoordinatorClear:
 
         # Lists should be cleared
         assert len(coordinator._data_point_unsubscribes) == 0
-        assert len(coordinator._status_unsubscribes) == 0
 
 
 class TestEventCoordinatorEventRouting:

@@ -15,9 +15,9 @@ the payload is retained.
 This is **not** an additive change. It re-keys the CUxD entities of every installation
 on upgrade, including direct-CCU installations.
 
-Only the **parameter-level** key changes. `generate_channel_unique_id` is unchanged:
-it namespaces the virtual-remote roots only, and did so for CUxD neither before nor
-after this change.
+In 2026.8.7 only the **parameter-level** key changed. 2027.1.1 applies the same rule to
+`generate_channel_unique_id`, which keys the event groups, and there also to the internal
+addresses (`INT000*`, e.g. heating groups).
 
 ## Breaking Changes
 
@@ -46,12 +46,20 @@ generate_unique_id(
 # "<central_id>_calculated_cux2801001_1_state"
 ```
 
-### Unchanged: `generate_channel_unique_id`
+### `generate_channel_unique_id` prepends the central id as well (2027.1.1)
 
 ```python
 generate_channel_unique_id(config_provider=central, address="CUX2801001:1")
-# "cux2801001_1"   (before and after)
+# before: "cux2801001_1"
+# after:  "<central_id>_cux2801001_1"
 ```
+
+The unique id of a `ChannelEventGroup` is built on it. The central id stands inside the
+channel part, not in front of the whole key:
+
+| Old `unique_id`                     | New `unique_id`                                  |
+| ----------------------------------- | ------------------------------------------------ |
+| `event_group_keypress_cux2801001_1` | `event_group_keypress_<central_id>_cux2801001_1` |
 
 ## Migration Steps
 
@@ -108,9 +116,10 @@ grep -rn "cux[0-9]\{7\}_" tests/
 
 ## Compatibility Notes
 
-- `aiohomematic/model/support.py:generate_unique_id` is the only changed function.
-- The channel-level key, the address fold (`:` and `-` → `_`), the parameter append,
-  the prefix prepend and the final lowercasing are all unchanged.
+- `generate_unique_id` (2026.8.7) and `generate_channel_unique_id` (2027.1.1) in
+  `aiohomematic/model/support.py` are the only changed functions.
+- The address fold (`:` and `-` → `_`), the parameter append, the prefix prepend and
+  the final lowercasing are all unchanged.
 - The full cross-implementation golden set — including the newly scoped CUxD cases —
   is pinned by `tests/contract/test_unique_id_routing_key_contract.py`.
 - ⚠️ Unmeasured: whether CUxD devices occur in production installations at all, and in

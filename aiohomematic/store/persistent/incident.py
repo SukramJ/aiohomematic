@@ -33,6 +33,7 @@ Public API
 - IncidentStore: Persistent incident storage with size/time limits
 """
 
+import asyncio
 from datetime import datetime, timedelta
 import logging
 from typing import TYPE_CHECKING, Any, Final
@@ -82,7 +83,7 @@ class IncidentStore(BasePersistentCache, IncidentRecorderProtocol):
 
     """
 
-    __slots__ = ("_incidents_by_type", "_loaded", "_max_age_days", "_max_per_type")
+    __slots__ = ("_incidents_by_type", "_load_lock", "_loaded", "_max_age_days", "_max_per_type")
 
     def __init__(
         self,
@@ -106,6 +107,7 @@ class IncidentStore(BasePersistentCache, IncidentRecorderProtocol):
         self._max_per_type: Final = max_per_type
         self._max_age_days: Final = max_age_days
         self._incidents_by_type: dict[IncidentType, list[IncidentSnapshot]] = {}
+        self._load_lock: Final = asyncio.Lock()
         self._loaded: bool = False
 
     is_loaded: Final = DelegatedProperty[bool](path="_loaded")
@@ -197,7 +199,7 @@ class IncidentStore(BasePersistentCache, IncidentRecorderProtocol):
         Record a new incident and persist it.
 
         The incident is saved to disk automatically (debounced).
-        Does NOT load historical incidents - only adds to current session.
+        Loads historical incidents from disk on first call, so that the save keeps them.
 
         Args:
             incident_type: Type of incident.
@@ -211,6 +213,8 @@ class IncidentStore(BasePersistentCache, IncidentRecorderProtocol):
             The created IncidentSnapshot.
 
         """
+        await self._ensure_loaded()
+
         # Generate unique incident ID
         incident_id = f"{incident_type.value}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
 
@@ -284,36 +288,12 @@ class IncidentStore(BasePersistentCache, IncidentRecorderProtocol):
         return {"incidents": []}
 
     async def _ensure_loaded(self) -> None:
-        """Load historical incidents from disk if not already loaded."""
-        if self._loaded:
-            return
-
-        # Remember current in-memory incidents (from this session)
-        current_session_by_type: dict[IncidentType, list[IncidentSnapshot]] = {}
-        for incident_type, incidents in self._incidents_by_type.items():
-            current_session_by_type[incident_type] = list(incidents)
-
-        # Load from disk
-        await self.load()
-
-        # Merge: disk incidents first, then current session incidents
-        # (avoiding duplicates by incident_id)
-        for incident_type, session_incidents in current_session_by_type.items():
-            if incident_type not in self._incidents_by_type:
-                self._incidents_by_type[incident_type] = []
-            type_incidents = self._incidents_by_type[incident_type]
-            existing_ids = {i.incident_id for i in type_incidents}
-            for incident in session_incidents:
-                if incident.incident_id not in existing_ids:
-                    type_incidents.append(incident)
-
-        # Re-sort by timestamp and enforce per-type limits
-        for incidents in self._incidents_by_type.values():
-            incidents.sort(key=lambda i: i.timestamp_iso)
-            while len(incidents) > self._max_per_type:
-                incidents.pop(0)
-
-        self._loaded = True
+        """Load historical incidents from disk once, before the first incident is added."""
+        async with self._load_lock:
+            if self._loaded:
+                return
+            await self.load()
+            self._loaded = True
 
     def _process_loaded_content(self, *, data: dict[str, Any]) -> None:
         """

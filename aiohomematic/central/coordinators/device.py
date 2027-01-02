@@ -39,12 +39,13 @@ from aiohomematic.const import (
     SystemEventType,
 )
 from aiohomematic.decorators import inspector
-from aiohomematic.exceptions import AioHomematicException
+from aiohomematic.exceptions import AioHomematicException, CircuitBreakerOpenException, NoConnectionException
 from aiohomematic.interfaces import (
     CallbackDataPointProtocol,
     CentralInfoProtocol,
     ChannelEventGroupProtocol,
     ChannelProtocol,
+    ClientProtocol,
     ClientProviderProtocol,
     ConfigProviderProtocol,
     CoordinatorProviderProtocol,
@@ -72,8 +73,12 @@ from aiohomematic.model.week_profile_data_point import create_week_profile_data_
 from aiohomematic.property_decorators import DelegatedProperty
 from aiohomematic.store.types import IncidentSeverity, IncidentType
 from aiohomematic.support import extract_exc_args
+from aiohomematic.support.address import get_device_address
 
 _LOGGER: Final = logging.getLogger(__name__)
+
+# Seconds between two attempts to complete devices whose descriptions could not be fetched
+_INCOMPLETE_DEVICES_RETRY_INTERVAL: Final = 60.0
 
 # Waiting times (seconds) before the backend is asked for its devices. The callback about a change can
 # arrive before the change shows in listDevices: rfd reports a deletion before it carries it out
@@ -100,6 +105,8 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
         "_event_subscription_manager",
         "_file_operations",
         "_incident_recorder",
+        "_incomplete_devices",
+        "_incomplete_devices_retry_pending",
         "_parameter_visibility_provider",
         "_paramset_description_provider",
         "_task_scheduler",
@@ -164,6 +171,10 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
         self._parameter_visibility_provider: Final = parameter_visibility_provider
         self._paramset_description_provider: Final = paramset_description_provider
         self._task_scheduler: Final = task_scheduler
+        # Devices without all paramset descriptions, because the backend did not answer. They are not
+        # built: without parameters the consumer would take their entities for deleted ones.
+        self._incomplete_devices: Final[dict[str, set[str]]] = {}
+        self._incomplete_devices_retry_pending: bool = False
         # interface_id -> device address -> device/channel address -> description
         self._delayed_device_descriptions: Final[dict[str, dict[str, dict[str, DeviceDescription]]]] = defaultdict(
             lambda: defaultdict(dict)
@@ -265,6 +276,7 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
 
         """
         async with self._device_add_semaphore:
+            await self._fetch_missing_paramset_descriptions()
             if new_device_addresses := self.check_for_new_device_addresses():
                 await self._repair_incomplete_device_descriptions(new_device_addresses=new_device_addresses)
                 await self.create_devices(
@@ -332,7 +344,7 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
             )
 
             # Set difference: addresses in cache but not yet created as Device objects
-            if new_set := addresses - existing_addresses:
+            if new_set := addresses - existing_addresses - self._incomplete_devices.get(iid, set()):
                 new_device_addresses[iid] = new_set
 
         # Dispatch: single interface or all interfaces
@@ -397,6 +409,8 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
                     # Do we check for duplicates here? For now, we do.
                     if self.device_registry.has_device(address=device_address):
                         continue
+                    # A device takes milliseconds: without a turn for others, hundreds block the loop for seconds
+                    await asyncio.sleep(0)
                     device: DeviceProtocol | None = None
                     try:
                         context = DeviceContext(
@@ -458,7 +472,18 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
         _LOGGER.debug("CREATE_DEVICES: Finished creating devices for %s", self._central_info.name)
 
         if new_devices:
-            await asyncio.gather(*(device.finalize_init() for device in new_devices))
+            for device, result in zip(
+                devices := tuple(new_devices),
+                await asyncio.gather(*(device.finalize_init() for device in devices), return_exceptions=True),
+                strict=True,
+            ):
+                if isinstance(result, Exception):
+                    # The devices are registered, so they would not be announced a second time
+                    _LOGGER.error(  # i18n-log: ignore
+                        "CREATE_DEVICES: Initial values of %s failed: %s",
+                        device.address,
+                        extract_exc_args(exc=result),
+                    )
             new_dps: dict[DataPointCategory, Any] = _get_new_data_points(new_devices=new_devices)
             new_dps[DataPointCategory.EVENT_GROUP] = _get_new_event_groups(new_devices=new_devices)
             self._coordinator_provider.event_coordinator.publish_system_event(
@@ -511,11 +536,17 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
             str(addresses),
         )
 
+        # At the start the backend reports deletions before the devices are built from the cache
+        device_descriptions = self._coordinator_provider.cache_coordinator.device_descriptions
         known = {
-            address: device
+            address: get_device_address(address=address)
             for address in addresses
-            if (device := self.device_registry.get_device(address=address)) is not None
-            and device.interface_id == interface_id
+            if (
+                (device := self.device_registry.get_device(address=address)) is not None
+                and device.interface_id == interface_id
+            )
+            or device_descriptions.has_address(interface_id=interface_id, address=address)
+            or get_device_address(address=address) in self._delayed_device_descriptions.get(interface_id, {})
         }
         if not known:
             return
@@ -527,17 +558,22 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
         if (listed := await self._get_backend_devices(interface_id=interface_id, is_expected=_is_gone)) is None:
             _LOGGER.warning(  # i18n-log: ignore
                 "DELETE_DEVICES: Keeping %i device(s), %s does not answer",
-                len({device.address for device in known.values()}),
+                len(set(known.values())),
                 interface_id,
             )
             return
 
-        if gone := tuple(address for address, device in known.items() if device.address not in listed):
+        if gone := tuple(address for address, device_address in known.items() if device_address not in listed):
+            # Also those that wait for the user
+            for address in gone:
+                self._delayed_device_descriptions.get(interface_id, {}).pop(known[address], None)
             await self._delete_devices(interface_id=interface_id, addresses=gone)
 
         # Only channels are gone, the device itself is still there: take over its new structure
         for device_address in {
-            device.address for address, device in known.items() if address not in listed and device.address in listed
+            device_address
+            for address, device_address in known.items()
+            if address not in listed and device_address in listed
         }:
             await self.update_device(interface_id=interface_id, device_address=device_address)
 
@@ -953,6 +989,10 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
             )
             return
 
+        await self._reload_changed_devices(
+            interface_id=interface_id, device_descriptions=device_descriptions, source=source
+        )
+
         async with self._device_add_semaphore:
             new_device_descriptions = self._identify_new_device_descriptions(
                 device_descriptions=device_descriptions, interface_id=interface_id
@@ -1002,7 +1042,7 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
                     self._coordinator_provider.cache_coordinator.device_details.add_interface(
                         address=dev_desc["ADDRESS"], interface=client.interface
                     )
-                    await client.fetch_paramset_descriptions(device_description=dev_desc)
+                await self._fetch_paramset_descriptions(client=client, device_descriptions=devices_missing_paramsets)
 
                 # Emit event ONCE after batch to trigger automatic cache persistence
                 await self._event_bus_provider.event_bus.publish(
@@ -1071,6 +1111,7 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
 
             client = self._coordinator_provider.client_coordinator.get_client(interface_id=interface_id)
             save_descriptions = False
+            fetch_descriptions: list[DeviceDescription] = []
             for dev_desc in descriptions_to_cache:
                 try:
                     self._coordinator_provider.cache_coordinator.device_descriptions.add_device(
@@ -1084,15 +1125,16 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
                     )
                     # Only fetch paramset descriptions for new devices (not needed for refresh)
                     if source != SourceOfDeviceCreation.REFRESH or dev_desc in new_device_descriptions:
-                        await client.fetch_paramset_descriptions(device_description=dev_desc)
+                        fetch_descriptions.append(dev_desc)
                     save_descriptions = True
                 except Exception as exc:  # noqa: BLE001 - per-device update; skip this device and continue batch  # pragma: no cover
-                    save_descriptions = False
                     _LOGGER.error(  # i18n-log: ignore
                         "UPDATE_CACHES_WITH_NEW_DEVICES failed: %s [%s]",
                         type(exc).__name__,
                         extract_exc_args(exc=exc),
                     )
+
+            await self._fetch_paramset_descriptions(client=client, device_descriptions=tuple(fetch_descriptions))
 
             # Emit event ONCE after batch to trigger automatic cache persistence
             if save_descriptions:
@@ -1290,11 +1332,92 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
                 device := self.device_registry.get_device(address=address)
             ) is not None and device.interface_id == interface_id:
                 await self.remove_device(device=device)
+            # Not built yet, or built without all of its channels
+            self._coordinator_provider.cache_coordinator.remove_device_descriptions(
+                interface_id=interface_id, device_address=get_device_address(address=address)
+            )
+            self._incomplete_devices.get(interface_id, set()).discard(get_device_address(address=address))
 
         await self._coordinator_provider.cache_coordinator.save_all(
             save_device_descriptions=True,
             save_paramset_descriptions=True,
         )
+
+    async def _fetch_missing_paramset_descriptions(self) -> None:
+        """
+        Fetch the paramset descriptions that are missing for cached device descriptions.
+
+        Both caches are separate files. If the paramset descriptions of a device were never
+        fetched or never saved, the device would be built without parameters. The backend does
+        not report the device again, because ``listDevices`` contains it.
+        """
+        cache_coordinator = self._coordinator_provider.cache_coordinator
+        fetched = False
+        for interface_id in self._coordinator_provider.client_coordinator.interface_ids:
+            if not self._coordinator_provider.client_coordinator.has_client(
+                interface_id=interface_id
+            ) or not cache_coordinator.device_descriptions.has_device_descriptions(interface_id=interface_id):
+                continue
+            if not (
+                missing := self._identify_devices_missing_paramsets(
+                    interface_id=interface_id,
+                    device_descriptions=tuple(
+                        cache_coordinator.device_descriptions.get_raw_device_descriptions(interface_id=interface_id)
+                    ),
+                )
+            ):
+                continue
+            _LOGGER.info(  # i18n-log: ignore
+                "FETCH_MISSING_PARAMSETS: Fetching paramset descriptions of %i device(s)/channel(s) on %s",
+                len(missing),
+                interface_id,
+            )
+            client = self._coordinator_provider.client_coordinator.get_client(interface_id=interface_id)
+            await self._fetch_paramset_descriptions(client=client, device_descriptions=missing)
+            fetched = True
+        if fetched:
+            await cache_coordinator.save_if_changed(save_paramset_descriptions=True)
+
+    async def _fetch_paramset_descriptions(
+        self, *, client: ClientProtocol, device_descriptions: tuple[DeviceDescription, ...]
+    ) -> None:
+        """
+        Fetch the paramset descriptions and keep back the devices the backend gave no answer for.
+
+        These devices stay in the cache and are completed later, see _retry_incomplete_devices.
+        """
+        interface_id = client.interface_id
+        incomplete: set[str] = set()
+        for device_description in device_descriptions:
+            address = device_description["ADDRESS"]
+            try:
+                await client.fetch_paramset_descriptions(device_description=device_description)
+            except CircuitBreakerOpenException, NoConnectionException:
+                incomplete.add(get_device_address(address=address))
+            except Exception as exc:  # noqa: BLE001 - per-device fetch; skip this description and continue batch
+                _LOGGER.error(  # i18n-log: ignore
+                    "FETCH_PARAMSET_DESCRIPTIONS failed for %s: %s [%s]",
+                    address,
+                    type(exc).__name__,
+                    extract_exc_args(exc=exc),
+                )
+        known = self._incomplete_devices.setdefault(interface_id, set())
+        known.difference_update({get_device_address(address=desc["ADDRESS"]) for desc in device_descriptions})
+        known.update(incomplete)
+        if not incomplete:
+            return
+
+        _LOGGER.warning(  # i18n-log: ignore
+            "FETCH_PARAMSET_DESCRIPTIONS: No answer from %s for %i device(s), trying again in %i s",
+            interface_id,
+            len(incomplete),
+            int(_INCOMPLETE_DEVICES_RETRY_INTERVAL),
+        )
+        if not self._incomplete_devices_retry_pending:
+            self._incomplete_devices_retry_pending = True
+            self._task_scheduler.create_task(
+                target=self._retry_incomplete_devices, name=f"retry-incomplete-devices-{self._central_info.name}"
+            )
 
     async def _get_backend_devices(
         self, *, interface_id: str, is_expected: Callable[[Mapping[str, DeviceDescription]], bool]
@@ -1318,6 +1441,28 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
             if is_expected(listed):
                 break
         return listed
+
+    def _identify_changed_devices(
+        self, *, interface_id: str, device_descriptions: tuple[DeviceDescription, ...]
+    ) -> set[str]:
+        """Return the addresses of the cached devices whose version differs from the reported one."""
+        registry = self._coordinator_provider.cache_coordinator.device_descriptions
+        changed: set[str] = set()
+        for dev_desc in device_descriptions:
+            address = dev_desc["ADDRESS"]
+            if (
+                (version := dev_desc.get("VERSION")) is not None
+                and registry.has_address(interface_id=interface_id, address=address)
+                and (
+                    cached_version := registry.get_device_description(interface_id=interface_id, address=address).get(
+                        "VERSION"
+                    )
+                )
+                is not None
+                and cached_version != version
+            ):
+                changed.add(get_device_address(address=address))
+        return changed
 
     def _identify_devices_missing_paramsets(
         self, *, interface_id: str, device_descriptions: tuple[DeviceDescription, ...]
@@ -1452,6 +1597,31 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
             not in known_addresses
         )
 
+    async def _reload_changed_devices(
+        self,
+        *,
+        interface_id: str,
+        device_descriptions: tuple[DeviceDescription, ...],
+        source: SourceOfDeviceCreation,
+    ) -> None:
+        """
+        Read the known devices again that the backend reports with another version.
+
+        They were updated while nobody listened, so their paramset descriptions are outdated, too.
+        """
+        if source != SourceOfDeviceCreation.NEW:
+            return
+        client = self._coordinator_provider.client_coordinator.get_client(interface_id=interface_id)
+        for device_address in sorted(
+            self._identify_changed_devices(interface_id=interface_id, device_descriptions=device_descriptions)
+        ):
+            _LOGGER.info(  # i18n-log: ignore
+                "ADD_NEW_DEVICES: Version of %s on %s has changed, reading the device again",
+                device_address,
+                interface_id,
+            )
+            await self._reload_device(client=client, device_address=device_address)
+
     async def _reload_device(
         self,
         *,
@@ -1492,6 +1662,8 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
                 cache_coordinator.device_descriptions.remove_device(device=device)
                 cache_coordinator.paramset_descriptions.remove_device(device=device)
                 await self.remove_device(device=device)
+            # Not built yet, or built without all of its channels
+            cache_coordinator.remove_device_descriptions(interface_id=interface_id, device_address=address)
 
         # A device that was not known before is a new one, which may have to wait for the user
         await self._add_new_devices(
@@ -1573,18 +1745,50 @@ class DeviceCoordinator(FirmwareDataRefresherProtocol):
                     device_address,
                     interface_id,
                 )
-                for device_description in await client.get_all_device_descriptions(device_address=device_address):
+                device_descriptions = await client.get_all_device_descriptions(device_address=device_address)
+                for device_description in device_descriptions:
                     device_descriptions_registry.add_device(
                         interface_id=interface_id, device_description=device_description
                     )
-                    await client.fetch_paramset_descriptions(device_description=device_description)
                     repaired = True
+                await self._fetch_paramset_descriptions(client=client, device_descriptions=device_descriptions)
 
         if repaired:
             await self._coordinator_provider.cache_coordinator.save_all(
                 save_device_descriptions=True,
                 save_paramset_descriptions=True,
             )
+
+    async def _retry_incomplete_devices(self) -> None:
+        """Complete and build the devices that were kept back. Ends when none is left."""
+        is_reported = False
+        try:
+            while any(self._incomplete_devices.values()):
+                await asyncio.sleep(_INCOMPLETE_DEVICES_RETRY_INTERVAL)
+                try:
+                    await self.check_and_create_devices_from_cache()
+                except Exception:
+                    # Nobody else starts this loop again for these devices
+                    _LOGGER.exception("RETRY_INCOMPLETE_DEVICES failed")  # i18n-log: ignore
+                # A short interruption is no issue for the user: report what the first retry did not solve
+                if not is_reported and (
+                    issues := tuple(
+                        IntegrationIssue(
+                            issue_type=IntegrationIssueType.INCOMPLETE_DEVICE_DATA,
+                            severity=IntegrationIssueSeverity.ERROR,
+                            interface_id=interface_id,
+                            device_addresses=tuple(sorted(device_addresses)),
+                        )
+                        for interface_id, device_addresses in self._incomplete_devices.items()
+                        if device_addresses
+                    )
+                ):
+                    is_reported = True
+                    await self._event_bus_provider.event_bus.publish(
+                        event=SystemStatusChangedEvent(timestamp=datetime.now(), issues=issues)
+                    )
+        finally:
+            self._incomplete_devices_retry_pending = False
 
     def _schedule_paramset_consistency_check(
         self,

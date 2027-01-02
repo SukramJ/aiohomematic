@@ -101,7 +101,7 @@ class _BaseInstallModeDataPoint(CallbackDataPoint, GenericHubDataPointProtocol):
         except AioHomematicException:
             return False
         else:
-            return client.capabilities.install_mode and self._central_info.available
+            return client.capabilities.install_mode and client.available
 
     @property
     def description(self) -> str | None:

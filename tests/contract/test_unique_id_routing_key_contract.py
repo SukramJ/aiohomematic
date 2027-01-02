@@ -86,13 +86,13 @@ CHANNEL_UNIQUE_ID_CASES: tuple[tuple[str, str, str], ...] = (
     ("ccu3", "VCU1234567:0", "vcu1234567_0"),
     ("ccu3", "VCU1234567", "vcu1234567"),
     ("ccu3", "ABC-DEF:2", "abc_def_2"),
-    # Virtual remotes are the only family namespaced at channel level.
+    # Virtual remotes and CUxD are namespaced at channel level: their event groups are keyed on it.
     ("ccu3", "BidCoS-RF:1", "ccu3_bidcos_rf_1"),
     ("ccu3", "HmIP-RCV-1:2", "ccu3_hmip_rcv_1_2"),
-    # Hub, internal and CUxD channel ids stay unscoped.
+    ("1234", "CUX2801001:1", "1234_cux2801001_1"),
+    ("1234", "CUX2801001", "1234_cux2801001"),
+    # Hub and internal channel ids stay unscoped.
     ("ccu3", "INT0001234:1", "int0001234_1"),
-    ("1234", "CUX2801001:1", "cux2801001_1"),
-    ("1234", "CUX2801001", "cux2801001"),
 )
 
 
@@ -161,9 +161,9 @@ class TestChannelUniqueIdRoutingKeyContract:
 class TestCentralScopingFamiliesContract:
     """Contract: Exactly the repeating address families are namespaced by the central."""
 
-    @pytest.mark.parametrize("address", ["hub", "install_mode", "program", "sysvar", "INT0001234:1", "CUX2801001:1"])
-    def test_only_virtual_remotes_are_scoped_at_channel_level(self, address: str) -> None:
-        """Contract: Channel-level keys carry the central id for virtual remotes only."""
+    @pytest.mark.parametrize("address", ["hub", "install_mode", "program", "sysvar", "INT0001234:1"])
+    def test_hub_and_internal_are_unscoped_at_channel_level(self, address: str) -> None:
+        """Contract: Channel-level keys of hub and internal addresses carry no central id."""
         channel_unique_id = generate_channel_unique_id(
             config_provider=_config_provider(central_id="ccu3"),  # type: ignore[arg-type]
             address=address,

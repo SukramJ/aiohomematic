@@ -48,6 +48,9 @@
   CCU, and a warning names it.
 - **A damaged data archive of openccu-data no longer stops the creation of devices.** The translated names are missing,
   and a warning names the file.
+- **Two CCUs with the same CUxD address share no event entities any more.** The unique id of the event groups of CUxD
+  devices carries the central id, like the other CUxD data points since 2026.8.7. Consumers that store it have to
+  migrate, see `docs/migrations/cuxd_unique_id_scoping_migration_2026_08.md`.
 
 # Version 2026.12.17 (2026-12-31)
 

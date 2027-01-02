@@ -66,7 +66,7 @@ _INTERNAL_ADDRESS_PREFIX: Final = "INT000"
 
 # Address prefix of CUxD devices (e.g. CUX2801001). CUxD hands out the same synthetic
 # addresses on every CCU it runs on, so - like the internal and virtual-remote families -
-# their parameter-level unique_id is namespaced by the central. Without it, two CCUs
+# their unique_id is namespaced by the central, at channel level too. Without it, two CCUs
 # bridged into one Home Assistant declare identical unique_ids and Home Assistant drops
 # one CCU's entities, permanently once the payload is retained.
 _CUXD_ADDRESS_PREFIX: Final = "CUX"
@@ -530,9 +530,17 @@ def generate_channel_unique_id(
     config_provider: ConfigProviderProtocol,
     address: str,
 ) -> str:
-    """Build unique identifier for a channel from address."""
+    """
+    Build unique identifier for a channel from address.
+
+    The central id is prepended for virtual remotes and CUxD, whose channels repeat
+    verbatim across CCUs. The unique id of an event group is built on this one.
+    """
     unique_id = address.replace(ADDRESS_SEPARATOR, "_").replace("-", "_")
-    if address.split(ADDRESS_SEPARATOR, maxsplit=1)[0] in VIRTUAL_REMOTE_ADDRESSES:
+    if (
+        address.startswith(_CUXD_ADDRESS_PREFIX)
+        or address.split(ADDRESS_SEPARATOR, maxsplit=1)[0] in VIRTUAL_REMOTE_ADDRESSES
+    ):
         return f"{config_provider.config.central_id}_{unique_id}".lower()
     return unique_id.lower()
 

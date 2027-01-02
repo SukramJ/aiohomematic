@@ -61,7 +61,7 @@ __all__ = [
 _LOGGER: Final = logging.getLogger(__name__)
 
 # Address prefix of CCU-internal addresses (e.g. INT0001234). They repeat verbatim on
-# every CCU, so their parameter-level unique_id is namespaced by the central.
+# every CCU, so their unique_id is namespaced by the central, at channel level too.
 _INTERNAL_ADDRESS_PREFIX: Final = "INT000"
 
 # Address prefix of CUxD devices (e.g. CUX2801001). CUxD hands out the same synthetic
@@ -533,12 +533,12 @@ def generate_channel_unique_id(
     """
     Build unique identifier for a channel from address.
 
-    The central id is prepended for virtual remotes and CUxD, whose channels repeat
-    verbatim across CCUs. The unique id of an event group is built on this one.
+    The central id is prepended for internal addresses, virtual remotes and CUxD, whose
+    channels repeat verbatim across CCUs. The unique id of an event group is built on this one.
     """
     unique_id = address.replace(ADDRESS_SEPARATOR, "_").replace("-", "_")
     if (
-        address.startswith(_CUXD_ADDRESS_PREFIX)
+        address.startswith((_INTERNAL_ADDRESS_PREFIX, _CUXD_ADDRESS_PREFIX))
         or address.split(ADDRESS_SEPARATOR, maxsplit=1)[0] in VIRTUAL_REMOTE_ADDRESSES
     ):
         return f"{config_provider.config.central_id}_{unique_id}".lower()

@@ -16,7 +16,8 @@ This is **not** an additive change. It re-keys the CUxD entities of every instal
 on upgrade, including direct-CCU installations.
 
 In 2026.8.7 only the **parameter-level** key changed. 2027.1.1 applies the same rule to
-`generate_channel_unique_id`, which keys the event groups.
+`generate_channel_unique_id`, which keys the event groups, and there also to the internal
+addresses (`INT000*`, e.g. heating groups).
 
 ## Breaking Changes
 

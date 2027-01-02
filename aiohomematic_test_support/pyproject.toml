@@ -8,6 +8,7 @@ build-backend = "setuptools.build_meta"
 name = "aiohomematic-test-support"
 # Version is dynamic, read from the package at build time
 dynamic = ["version"]
+license = "MIT"
 description = "Support-only package for AioHomematic (tests/dev). Not part of production builds."
 authors     = [
     {name = "SukramJ", email = "me@sukramj.dev"},
@@ -16,7 +17,6 @@ authors     = [
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3.14",
 ]
 requires-python = ">=3.14"
